@@ -25,11 +25,10 @@ uv run python main.py init
 uv run python main.py update
 uv run python main.py pool
 
-# 盘中扫描（命令行模式）
-uv run python main.py scan --once
+# 盘中手动扫描（命令行模式）
 uv run python main.py scan
 
-# 启动 Streamlit 看板（默认手动模式，可切换每 60 秒自动扫描）
+# 启动 Streamlit 看板（按需手动扫描）
 uv run streamlit run app.py
 
 # 历史日线近似回测（结果覆盖写入 data/backtest/）
@@ -47,12 +46,12 @@ uv run ruff format --check .
 | 路径 | 职责说明 |
 | :--- | :--- |
 | `main.py` | CLI 入口，解析 `init` / `update` / `pool` / `scan` / `backtest` 子命令与参数校验 |
-| `app.py` | Streamlit 实时看板：手动/自动扫描、历史扫描批次切换、四维显示过滤（不改库）、个股 120 日 K 线/MA20/MA60/当日实时 K 线与 120 日参考线、关注笔记（`signals`）与“关注复盘”标签页、侧边栏数据维护（带进度条）及历史回测标签页 |
-| `src/config.py` | 策略阈值、扫描间隔、并发线程数、超时重试、回测窗口及上海时区等全部常量 |
+| `app.py` | Streamlit 实时看板：按需手动扫描、历史扫描批次切换、四维显示过滤（不改库）、个股 120 日 K 线/MA20/MA60/当日实时 K 线与 120 日参考线、关注笔记（`signals`）与“关注复盘”标签页、侧边栏数据维护（带进度条）及历史回测标签页 |
+| `src/config.py` | 策略阈值、并发线程数、超时重试、回测窗口及上海时区等全部常量 |
 | `src/data_source.py` | 股票范围过滤、历史日线拉取与清洗、全市场快照增量更新、新浪 100 只/批实时行情拉取及盘中量比/换手率估算 |
 | `src/database.py` | DuckDB 建表与读写接口，以及同目录状态文件 `data/market.json` 的原子读写 |
 | `src/features.py` | 低位特征、CLV、低位池筛选掩码与优先级评分公式（日线回测与盘中扫描共用） |
-| `src/scanner.py` | 交易时段判定、最近完整交易日计算、`build_pool`、`scan_once`、`run_auto_scan` |
+| `src/scanner.py` | 交易时段判定、最近完整交易日计算、`build_pool`、`scan_once` |
 | `src/backtest.py` | 日线近似回测：计算 5/10/20/60 日未来收益及次日起 20 日 MFE/MAE 统计 |
 | `tests/` | `test_data_source.py`、`test_features.py`、`test_workflow.py`（含 Streamlit `AppTest`） |
 | `data/` | 运行时本地数据：`market.duckdb`、`market.json`、`backtest/` 导出结果（请勿提交大体积本地数据） |

@@ -2,7 +2,6 @@
 
 import json
 import logging
-import time
 from datetime import datetime
 
 import pandas as pd
@@ -17,10 +16,6 @@ logger = logging.getLogger(__name__)
 st.set_page_config(page_title="A 股低位放量扫描", layout="wide")
 st.title("A 股低位放量扫描")
 st.caption("低位、放量与日内价格位置帮助确定查看顺序，评分不代表收益预测。")
-mode = st.sidebar.radio("扫描模式", ["手动", "自动"])
-if st.session_state.get("previous_mode") != mode:
-    st.session_state.next_scan = 0.0
-    st.session_state.previous_mode = mode
 
 
 def show_maintenance_notice():
@@ -76,9 +71,7 @@ def _append_intraday_bar(
     return pd.concat([history, intraday], ignore_index=True), True
 
 
-def show_detail(
-    connection, row, *, scan_timestamp: str | None = None, current_mode: str = "手动"
-):
+def show_detail(connection, row, *, scan_timestamp: str | None = None):
     st.subheader(f"{row.symbol} · {row['name']}")
     columns = st.columns(6)
     for column, label, value in zip(
@@ -125,7 +118,6 @@ def show_detail(
         btn_col.write("")
         if btn_col.button(
             "加入关注",
-            disabled=current_mode == "自动",
             use_container_width=True,
             key="btn_save_signal",
         ):
@@ -231,18 +223,13 @@ def show_detail(
         )
 
 
-@st.fragment(run_every=config.SCAN_INTERVAL_SECONDS if mode == "自动" else None)
 def dashboard():
     bar_scan, bar_history = st.columns([1, 3])
-    clicked = bar_scan.button("扫描一次", disabled=mode == "自动", key="btn_scan_once")
-    due = mode == "自动" and time.monotonic() >= st.session_state.get("next_scan", 0)
+    clicked = bar_scan.button("扫描一次", key="btn_scan_once")
     try:
         with database.connect() as connection:
             phase = "手动待命"
-            if clicked or due:
-                st.session_state.next_scan = (
-                    time.monotonic() + config.SCAN_INTERVAL_SECONDS
-                )
+            if clicked:
                 st.session_state.scan_history_select = None
                 try:
                     now = datetime.now(config.TIMEZONE)
@@ -277,10 +264,10 @@ def dashboard():
                     connection, selected_ts
                 )
                 st.info(
-                    f"正在回看历史扫描批次：{pd.Timestamp(selected_ts).strftime('%Y-%m-%d %H:%M:%S')}（选回“最新扫描”可恢复实时视图）。"
+                    f"正在回看历史扫描批次：{pd.Timestamp(selected_ts).strftime('%Y-%m-%d %H:%M:%S')}（选回“最新扫描”可恢复最新视图）。"
                 )
             st.caption(
-                f"模式：{mode} · 状态：{st.session_state.get('phase', phase)} · "
+                f"状态：{st.session_state.get('phase', phase)} · "
                 f"当前展示扫描：{metadata.get('timestamp', '尚未扫描')}（上海时间）"
             )
             if not database.load_state().get("pool_date"):
@@ -377,14 +364,13 @@ def dashboard():
                     connection,
                     rows.loc[rows.symbol == symbol].iloc[0],
                     scan_timestamp=metadata.get("timestamp"),
-                    current_mode=mode,
                 )
     except Exception as exc:
         logger.exception("页面读取失败")
         st.error(f"无法读取数据：{exc}。请关闭其他命令行或页面进程后重试。")
 
 
-def render_signals_tab(current_mode: str):
+def render_signals_tab():
     st.caption(
         "记录人工关注的候选股票及复盘笔记，自动结合最新前复权收盘价追踪后续表现。"
     )
@@ -470,7 +456,6 @@ def render_signals_tab(current_mode: str):
             save_col.write("")
             if save_col.button(
                 "更新笔记",
-                disabled=current_mode == "自动",
                 use_container_width=True,
                 key="btn_update_signal_note",
             ):
@@ -491,7 +476,6 @@ def render_signals_tab(current_mode: str):
             del_col.write("")
             if del_col.button(
                 "删除记录",
-                disabled=current_mode == "自动",
                 use_container_width=True,
                 key="btn_delete_signal",
             ):
@@ -508,18 +492,35 @@ def render_signals_tab(current_mode: str):
         st.error(f"无法读取关注记录：{exc}")
 
 
+def _read_text_compat(path) -> str:
+    raw = path.read_bytes()
+    for encoding in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _load_saved_backtest():
     output = config.DB_PATH.parent / "backtest"
     summary_path = output / "summary.csv"
     excursions_path = output / "excursions.json"
     if not summary_path.exists() or not excursions_path.exists():
         return None
-    summary = pd.read_csv(summary_path)
-    excursions = json.loads(excursions_path.read_text(encoding="utf-8"))
+    try:
+        try:
+            summary = pd.read_csv(summary_path, encoding="utf-8")
+        except UnicodeDecodeError:
+            summary = pd.read_csv(summary_path, encoding="gb18030")
+        excursions = json.loads(_read_text_compat(excursions_path))
+    except Exception:
+        logger.exception("读取本地回测缓存失败")
+        return None
     return summary, excursions
 
 
-def render_backtest_tab(current_mode: str):
+def render_backtest_tab():
     st.caption("基于收盘日线近似统计历史收益分布，不等同于盘中实时成交效果。")
     controls = st.columns(3)
     clv_min = controls[0].selectbox(
@@ -543,11 +544,7 @@ def render_backtest_tab(current_mode: str):
         step=0.05,
         key="bt_position_max",
     )
-    run_clicked = st.button(
-        "运行历史回测",
-        disabled=current_mode == "自动",
-        key="btn_run_backtest",
-    )
+    run_clicked = st.button("运行历史回测", key="btn_run_backtest")
     if run_clicked:
         try:
             with (
@@ -609,8 +606,7 @@ def _format_update_summary(result: dict, *, pool_size: int | None = None) -> str
     return "，".join(parts)
 
 
-def render_maintenance_sidebar(current_mode: str):
-    st.sidebar.divider()
+def render_maintenance_sidebar():
     st.sidebar.subheader("数据维护")
     state = database.load_state()
     total_stocks = 0
@@ -626,27 +622,21 @@ def render_maintenance_sidebar(current_mode: str):
         f"最近更新：{update_info.get('date', '尚未更新')} · "
         f"股票池：{state.get('pool_date', '尚未生成')}"
     )
-    disabled = current_mode == "自动"
-    if disabled:
-        st.sidebar.info("请先切回“手动”模式再执行数据维护。")
 
     update_and_pool = st.sidebar.button(
         "一键更新并建池",
         type="primary",
-        disabled=disabled,
         use_container_width=True,
         key="btn_update_and_pool",
     )
     col_update, col_pool = st.sidebar.columns(2)
     update_only = col_update.button(
         "更新日线",
-        disabled=disabled,
         use_container_width=True,
         key="btn_update_only",
     )
     pool_only = col_pool.button(
         "生成股票池",
-        disabled=disabled,
         use_container_width=True,
         key="btn_build_pool",
     )
@@ -659,7 +649,6 @@ def render_maintenance_sidebar(current_mode: str):
         )
         init_clicked = st.button(
             "初始化 / 补齐近 250 日日线",
-            disabled=disabled,
             use_container_width=True,
             key="btn_init_history",
         )
@@ -725,7 +714,7 @@ tab_scan, tab_signals, tab_backtest = st.tabs(["实时扫描", "关注复盘", "
 with tab_scan:
     dashboard()
 with tab_signals:
-    render_signals_tab(mode)
+    render_signals_tab()
 with tab_backtest:
-    render_backtest_tab(mode)
-render_maintenance_sidebar(mode)
+    render_backtest_tab()
+render_maintenance_sidebar()

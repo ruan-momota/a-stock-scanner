@@ -1,5 +1,4 @@
 import logging
-import time
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
 
@@ -80,25 +79,3 @@ def scan_once(connection, now: datetime | None = None):
     )
     logger.info("股票池 %s 只，候选 %s 只，扫描结果已保存", len(pool), len(candidates))
     return metadata, candidates
-
-
-def run_auto_scan(connection):
-    logger.info(
-        "自动扫描已启动，每 %s 秒一轮，Ctrl+C 停止", config.SCAN_INTERVAL_SECONDS
-    )
-    while True:
-        started = time.monotonic()
-        try:
-            now = datetime.now(config.TIMEZONE)
-            phase = market_phase(now)
-            if phase in ("非交易日", "已收盘"):
-                logger.info("%s，结束扫描", phase)
-                return
-            if phase == "交易中":
-                scan_once(connection, now)
-            else:
-                logger.info("%s", phase)
-        except Exception:
-            logger.exception("本轮扫描失败，下一轮重试")
-        elapsed = time.monotonic() - started
-        time.sleep(max(1, config.SCAN_INTERVAL_SECONDS - elapsed))

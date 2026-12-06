@@ -20,8 +20,7 @@ def main(argv=None):
     )
     commands.add_parser("update", help="使用新浪全市场快照追加最新日线")
     commands.add_parser("pool", help="生成最近收盘日低位股票池")
-    scan = commands.add_parser("scan", help="盘中自动扫描，Ctrl+C停止")
-    scan.add_argument("--once", action="store_true", help="只扫描一次")
+    commands.add_parser("scan", help="执行一次盘中扫描")
     test = commands.add_parser("backtest", help="日线信号与后续收益统计")
     test.add_argument("--clv-min", type=float, choices=[0.6, 0.8])
     test.add_argument("--turnover-min", type=float)
@@ -49,12 +48,9 @@ def main(argv=None):
             if args.command == "pool":
                 print(scanner.build_pool(connection).to_string(index=False))
             elif args.command == "scan":
-                if args.once:
-                    metadata, rows = scanner.scan_once(connection)
-                    print(metadata)
-                    print(rows.to_string(index=False))
-                else:
-                    scanner.run_auto_scan(connection)
+                metadata, rows = scanner.scan_once(connection)
+                print(metadata)
+                print(rows.to_string(index=False))
             elif args.command == "backtest":
                 summary, excursions, output = backtest.run_and_export(
                     connection,

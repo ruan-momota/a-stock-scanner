@@ -85,13 +85,8 @@ def test_workflow(tmp_path, monkeypatch):
         assert (
             connection.execute("SELECT count(*) FROM scan_results").fetchone()[0] == 1
         )
-        phases = iter(["交易中", "已收盘"])
-        monkeypatch.setattr(scanner, "market_phase", lambda _: next(phases))
-        scans = []
-        monkeypatch.setattr(scanner, "scan_once", lambda *_: scans.append(1))
-        monkeypatch.setattr(scanner.time, "sleep", lambda _: None)
-        scanner.run_auto_scan(connection)
-        assert scans == [1]
+    monkeypatch.setattr(scanner, "scan_once", lambda *_: (metadata, candidates))
+    assert main(["scan"]) == 0
 
 
 def test_page_manual_does_not_request_quotes(tmp_path, monkeypatch):
@@ -100,19 +95,18 @@ def test_page_manual_does_not_request_quotes(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
 
     def forbidden(*_):
-        raise AssertionError("手动打开页面不应请求行情")
+        raise AssertionError("打开页面不应自动请求行情")
 
     monkeypatch.setattr(data_source, "get_realtime_quotes", forbidden)
     app = AppTest.from_file(str(config.ROOT / "app.py")).run(timeout=15)
     assert not app.exception
     assert not app.error
-    assert app.sidebar.radio[0].value == "手动"
     app.number_input[0].set_value(2.0).run()
     assert not app.exception
     assert not app.error
 
 
-def test_page_scan_detail_and_mode_switch(tmp_path, monkeypatch):
+def test_page_scan_and_detail(tmp_path, monkeypatch):
     from streamlit.testing.v1 import AppTest
 
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
@@ -151,15 +145,8 @@ def test_page_scan_detail_and_mode_switch(tmp_path, monkeypatch):
     app.selectbox(key="detail_symbol_select").select("600000").run()
     assert len(app.get("plotly_chart")) == 1
     assert len(calls) == 1
-    app.sidebar.radio[0].set_value("自动").run()
-    assert len(calls) == 2
-    app.session_state.next_scan = 0
-    app.run()
-    assert len(calls) == 3
-    assert len(app.get("plotly_chart")) == 1
-    app.sidebar.radio[0].set_value("手动").run()
     app.number_input[0].set_value(2.1).run()
-    assert len(calls) == 3
+    assert len(calls) == 1
     assert not app.error and not app.exception
 
 
@@ -204,11 +191,6 @@ def test_page_maintenance_buttons_and_backtest_tab(tmp_path, monkeypatch):
     app.button(key="btn_run_backtest").click().run(timeout=15)
     assert (tmp_path / "backtest" / "summary.csv").exists()
     assert not app.error and not app.exception
-
-    app.sidebar.radio[0].set_value("自动").run(timeout=15)
-    assert app.button(key="btn_update_and_pool").disabled
-    assert app.button(key="btn_init_history").disabled
-    assert app.button(key="btn_run_backtest").disabled
 
 
 def test_history_scan_selector_and_signals_review_with_ex_rights(tmp_path, monkeypatch):
@@ -288,3 +270,22 @@ def test_history_scan_selector_and_signals_review_with_ex_rights(tmp_path, monke
     app.button(key="btn_delete_signal").click().run(timeout=15)
     with database.connect() as connection:
         assert database.load_signals(connection).empty
+
+
+def test_page_loads_legacy_gbk_backtest_cache(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
+    output = tmp_path / "backtest"
+    output.mkdir()
+    (output / "summary.csv").write_text(
+        "交易日,样本数,平均收益,收益中位数,上涨比例,下跌比例\n5,10,0.01,0.01,0.6,0.4\n",
+        encoding="gbk",
+    )
+    (output / "excursions.json").write_text(
+        '{"信号数": 10, "完整20日样本数": 10, "平均MFE": 0.1, "平均MAE": -0.05}',
+        encoding="gbk",
+    )
+    app = AppTest.from_file(str(config.ROOT / "app.py")).run(timeout=15)
+    assert not app.exception
+    assert not app.error
