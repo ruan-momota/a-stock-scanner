@@ -17,7 +17,7 @@ uv run streamlit run app.py
 
 ## 数据来源
 
-初始化使用新浪前复权日线；每日更新使用新浪全市场快照，两者的成交量都从股转换为手。新浪快照不提供换手率，因此增量日线的换手率为空。盘中扫描也使用新浪，但只按批次请求本地低位股票池，不重复下载全市场行情。项目不自动切换数据源。字段单位依据 [AKShare 股票数据文档](https://akshare.akfamily.xyz/data/stock/stock.html)。
+初始化使用新浪前复权日线；每日更新直接请求新浪全市场快照（`Market_Center.getHQNodeData`），成交量从股转换为手，同时直接入库当日换手率（`turnoverratio`）并利用官方昨收（`settlement`）与本地上日收盘价自动检测除权除息、维护累计复权因子 `adj_factor`（查询时按最新因子动态前复权，不覆写历史行）。若距离上次更新缺失中间交易日，`update` 会提示先运行 `init` 补齐。盘中扫描也使用新浪，但只按批次请求本地低位股票池，不重复下载全市场行情。项目不自动切换数据源。字段单位依据 [AKShare 股票数据文档](https://akshare.akfamily.xyz/data/stock/stock.html)。
 
 ## 每日使用
 

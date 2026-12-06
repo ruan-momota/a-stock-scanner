@@ -38,10 +38,9 @@ def build_pool(connection, day: date | None = None):
     state = database.load_state()
     if not state.get("stocks"):
         raise ValueError("还没有股票名单，请先运行 init。")
-    history = database.load_daily(connection)
+    history = database.load_daily(connection, end_date=day)
     if history.empty:
         raise ValueError("还没有日线数据，请先运行 init。")
-    history = history.loc[history["date"] <= str(day)]
     daily = features.calculate_daily_features(history)
     pool = daily.loc[
         (daily["date"] == str(day)) & features.low_position_mask(daily)

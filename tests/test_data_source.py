@@ -194,10 +194,59 @@ def test_source_is_persisted_reused_and_cannot_mix_prices(tmp_path, monkeypatch)
     assert sources == ["sina"]
 
 
+def test_sina_snapshot_pagination_parses_turnover_and_settlement(monkeypatch):
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, text):
+            self.text = text
+
+        @staticmethod
+        def raise_for_status():
+            return None
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def get(self, url, params=None, timeout=None):
+            calls.append((url, params))
+            if "getHQNodeStockCount" in url:
+                return FakeResponse('"81"')
+            page = params["page"]
+            if page == "1":
+                return FakeResponse(
+                    '[{"symbol":"sh600000","open":"10.0","high":"12.0",'
+                    '"low":"9.0","trade":"11.0","settlement":"10.5",'
+                    '"volume":"10000","amount":"110000","turnoverratio":"3.45"}]'
+                )
+            return FakeResponse(
+                '[{symbol:"sz000001",open:"20.0",high:"21.0",'
+                'low:"19.5",trade:"20.5",settlement:"20.0",'
+                'volume:"20000",amount:"410000",turnoverratio:"1.25"}]'
+            )
+
+    monkeypatch.setattr(data_source.requests, "Session", FakeSession)
+    rows = data_source.get_daily_snapshot(date(2026, 9, 11))
+    assert len(calls) == 3
+    rows = rows.set_index("symbol")
+    assert rows.loc["600000", "volume"] == 100.0
+    assert rows.loc["600000", "turnover"] == pytest.approx(3.45)
+    assert rows.loc["600000", "settlement"] == pytest.approx(10.5)
+    assert rows.loc["000001", "turnover"] == pytest.approx(1.25)
+
+
 def test_update_appends_one_market_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
     day = date(2026, 9, 11)
     previous = day - timedelta(days=1)
+    monkeypatch.setattr(data_source, "get_trading_days", lambda: (previous, day))
     stocks = pd.DataFrame(
         [
             {"symbol": "600000", "name": "已完成", "market": "沪市主板"},
@@ -226,17 +275,19 @@ def test_update_appends_one_market_snapshot(tmp_path, monkeypatch):
         snapshots.append(1)
         return pd.DataFrame(
             {
-                "代码": ["sz000001"],
-                "今开": [10.0],
-                "最高": [12.0],
-                "最低": [9.0],
-                "最新价": [11.0],
-                "成交量": [10000.0],
-                "成交额": [110000.0],
+                "symbol": ["sz000001"],
+                "open": [10.0],
+                "high": [12.0],
+                "low": [9.0],
+                "trade": [11.0],
+                "settlement": [11.0],
+                "volume": [10000.0],
+                "amount": [110000.0],
+                "turnoverratio": [3.25],
             }
         )
 
-    monkeypatch.setattr(data_source.ak, "stock_zh_a_spot", snapshot)
+    monkeypatch.setattr(data_source, "_fetch_sina_snapshot_raw", snapshot)
     with database.connect() as connection:
         database.save_daily(connection, row("600000", day))
         database.save_daily(connection, row("000001", previous))
@@ -247,13 +298,168 @@ def test_update_appends_one_market_snapshot(tmp_path, monkeypatch):
     assert snapshots == [1]
     assert rows.date.dt.date.tolist() == [previous, day]
     assert rows.iloc[-1].volume == 100.0
-    assert pd.isna(rows.iloc[-1].turnover)
+    assert rows.iloc[-1].turnover == pytest.approx(3.25)
+    assert rows.iloc[-1].adj_factor == pytest.approx(1.0)
     assert result == {
         "date": day.isoformat(),
         "saved": 1,
+        "adjusted": [],
         "failed": {},
         "skipped": 1,
     }
+
+
+def test_update_handles_ex_rights_via_adj_factor_and_dynamic_qfq(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
+    day1 = date(2026, 9, 9)
+    day2 = date(2026, 9, 10)
+    day3 = date(2026, 9, 11)
+    monkeypatch.setattr(data_source, "get_trading_days", lambda: (day1, day2, day3))
+    stocks = [{"symbol": "000001", "name": "除权测试", "market": "深市主板"}]
+    initial = pd.DataFrame(
+        {
+            "symbol": ["000001"],
+            "date": [day1],
+            "open": [10.0],
+            "high": [12.0],
+            "low": [9.0],
+            "close": [10.0],
+            "volume": [100.0],
+            "amount": [100000.0],
+            "turnover": [2.0],
+        }
+    )
+    snapshots = {
+        day2: pd.DataFrame(
+            {
+                "symbol": ["sz000001"],
+                "open": [5.0],
+                "high": [5.5],
+                "low": [4.8],
+                "trade": [5.2],
+                "settlement": [5.0],
+                "volume": [20000.0],
+                "amount": [104000.0],
+                "turnoverratio": [4.2],
+            }
+        ),
+        day3: pd.DataFrame(
+            {
+                "symbol": ["sz000001"],
+                "open": [5.0],
+                "high": [5.3],
+                "low": [4.9],
+                "trade": [5.1],
+                "settlement": [5.0],
+                "volume": [18000.0],
+                "amount": [91800.0],
+                "turnoverratio": [2.8],
+            }
+        ),
+    }
+    current_day = {"value": day2}
+    monkeypatch.setattr(
+        data_source,
+        "_fetch_sina_snapshot_raw",
+        lambda: snapshots[current_day["value"]],
+    )
+    with database.connect() as connection:
+        database.save_daily(connection, initial)
+        database.save_state(history_source="sina", stocks=stocks)
+        res2 = data_source.update_history(connection, day2)
+        current_day["value"] = day3
+        res3 = data_source.update_history(connection, day3)
+        raw_rows = database.load_daily(connection, "000001", adjusted=False)
+        qfq_day2 = database.load_daily(connection, "000001", end_date=day2)
+        qfq_day3 = database.load_daily(connection, "000001")
+
+    assert res2["adjusted"] == ["000001"]
+    assert res3["adjusted"] == ["000001"]
+    # 历史原始行不被覆盖，累计复权因子递增
+    assert raw_rows["close"].tolist() == pytest.approx([10.0, 5.2, 5.1])
+    assert raw_rows["adj_factor"].tolist() == pytest.approx([1.0, 2.0, 2.08])
+    # 截至 day2 动态前复权：day1 折半为 5.0（与 day2 除权参考价一致）
+    assert qfq_day2["close"].tolist() == pytest.approx([5.0, 5.2])
+    assert qfq_day2["high"].tolist() == pytest.approx([6.0, 5.5])
+    # 截至 day3 动态前复权：day2 变为 5.0（与 day3 除权参考价一致），day1 为 10 / 2.08
+    assert qfq_day3["close"].tolist() == pytest.approx([10.0 / 2.08, 5.0, 5.1])
+    assert qfq_day3["turnover"].tolist() == pytest.approx([2.0, 4.2, 2.8])
+
+
+def test_update_rejects_missing_intermediate_trading_days(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
+    day1 = date(2026, 9, 9)
+    day2 = date(2026, 9, 10)
+    day3 = date(2026, 9, 11)
+    monkeypatch.setattr(data_source, "get_trading_days", lambda: (day1, day2, day3))
+    with database.connect() as connection:
+        database.save_daily(
+            connection,
+            pd.DataFrame(
+                {
+                    "symbol": ["000001"],
+                    "date": [day1],
+                    "open": [10.0],
+                    "high": [11.0],
+                    "low": [9.5],
+                    "close": [10.5],
+                    "volume": [100.0],
+                    "amount": [105000.0],
+                    "turnover": [1.5],
+                }
+            ),
+        )
+        database.save_state(
+            history_source="sina",
+            stocks=[{"symbol": "000001", "name": "测试", "market": "深市主板"}],
+        )
+        with pytest.raises(ValueError, match="缺少中间交易日"):
+            data_source.update_history(connection, day3)
+
+
+def test_reinit_stitches_older_adj_factor_and_baselines_survive_nan_turnover(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
+    dates = pd.bdate_range("2025-01-01", periods=140)
+    old = pd.DataFrame(
+        {
+            "symbol": "600000",
+            "date": dates[:135],
+            "open": 10.0,
+            "high": 11.0,
+            "low": 9.0,
+            "close": 10.0,
+            "volume": 100.0,
+            "amount": 100000.0,
+            "turnover": [2.0] * 5 + [float("nan")] * 130,
+        }
+    )
+    # 模拟重跑 init 下载最新 qfq 区间（假设中途 10 送 10，重叠日由 10.0 变为 5.0）
+    refreshed = pd.DataFrame(
+        {
+            "symbol": "600000",
+            "date": dates[130:],
+            "open": 5.0,
+            "high": 5.5,
+            "low": 4.5,
+            "close": 5.0,
+            "volume": 100.0,
+            "amount": 50000.0,
+            "turnover": float("nan"),
+        }
+    )
+    with database.connect() as connection:
+        database.save_daily(connection, old)
+        database.save_daily(connection, refreshed, stitch_qfq=True)
+        qfq = database.load_daily(connection, "600000")
+        baselines = database.load_quote_baselines(
+            connection, ["600000"], dates[-1].date()
+        )
+
+    assert qfq["close"].tolist() == pytest.approx([5.0] * 140)
+    assert baselines.iloc[0]["avg_volume_20"] == pytest.approx(100.0)
+    assert baselines.iloc[0]["volume_per_turnover"] == pytest.approx(50.0)
 
 
 def test_eastmoney_list_failure_explains_initialization_stage(monkeypatch):

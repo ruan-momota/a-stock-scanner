@@ -1,7 +1,9 @@
 """获取和整理行情数据，不包含选股规则。"""
 
 import csv
+import json
 import logging
+import math
 import re
 import time
 from datetime import date, datetime
@@ -44,6 +46,20 @@ SINA_QUOTE_HEADERS = {
     "Referer": "https://finance.sina.com.cn/",
     "User-Agent": "Mozilla/5.0",
 }
+SINA_SNAPSHOT_COUNT_URL = (
+    "https://vip.stock.finance.sina.com.cn/quotes_service/api/"
+    "json_v2.php/Market_Center.getHQNodeStockCount"
+)
+SINA_SNAPSHOT_URL = (
+    "https://vip.stock.finance.sina.com.cn/quotes_service/api/"
+    "json_v2.php/Market_Center.getHQNodeData"
+)
+SINA_SNAPSHOT_PAGE_SIZE = 80
+SINA_SNAPSHOT_HEADERS = {
+    "Referer": "https://vip.stock.finance.sina.com.cn/",
+    "User-Agent": "Mozilla/5.0",
+}
+EX_RIGHTS_PRICE_TOLERANCE = 0.005
 
 
 def request(function, **kwargs):
@@ -246,8 +262,11 @@ def get_daily_history(
     return clean_daily(daily)
 
 
-def clean_daily(daily: pd.DataFrame) -> pd.DataFrame:
-    daily = daily[list(DAILY_COLUMNS.values())].copy()
+def clean_daily(
+    daily: pd.DataFrame, *, keep_columns: tuple[str, ...] = ()
+) -> pd.DataFrame:
+    columns = [*DAILY_COLUMNS.values(), *keep_columns]
+    daily = daily[columns].copy()
     daily["date"] = pd.to_datetime(daily["date"], errors="coerce")
     numeric = daily.columns.difference(["symbol", "date"])
     daily[numeric] = daily[numeric].apply(pd.to_numeric, errors="coerce")
@@ -261,27 +280,87 @@ def clean_daily(daily: pd.DataFrame) -> pd.DataFrame:
     return daily.loc[valid].drop_duplicates(["symbol", "date"]).sort_values("date")
 
 
+def _decode_sina_json(text: str):
+    try:
+        return json.loads(text)
+    except ValueError:
+        from akshare.utils import demjson
+
+        return demjson.decode(text)
+
+
+def _fetch_sina_snapshot_raw() -> pd.DataFrame:
+    with requests.Session() as session:
+        session.headers.update(SINA_SNAPSHOT_HEADERS)
+
+        def fetch_count():
+            response = session.get(
+                SINA_SNAPSHOT_COUNT_URL,
+                params={"node": "hs_a"},
+                timeout=config.REQUEST_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            matches = re.findall(r"\d+", response.text)
+            if not matches:
+                raise ValueError("新浪全市场股票总数解析失败。")
+            return int(matches[0])
+
+        total = request(fetch_count)
+        pages = math.ceil(total / SINA_SNAPSHOT_PAGE_SIZE)
+        frames = []
+        for page in range(1, pages + 1):
+
+            def fetch_page(page_num=page):
+                response = session.get(
+                    SINA_SNAPSHOT_URL,
+                    params={
+                        "page": str(page_num),
+                        "num": str(SINA_SNAPSHOT_PAGE_SIZE),
+                        "sort": "symbol",
+                        "asc": "1",
+                        "node": "hs_a",
+                        "symbol": "",
+                        "_s_r_a": "page",
+                    },
+                    timeout=config.REQUEST_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                payload = _decode_sina_json(response.text)
+                return pd.DataFrame(payload)
+
+            frame = request(fetch_page)
+            if not frame.empty:
+                frames.append(frame)
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
 def get_daily_snapshot(day: date) -> pd.DataFrame:
-    raw = request(ak.stock_zh_a_spot)
-    required = {"代码", "今开", "最高", "最低", "最新价", "成交量", "成交额"}
+    raw = _fetch_sina_snapshot_raw()
+    required = {
+        "symbol",
+        "open",
+        "high",
+        "low",
+        "trade",
+        "volume",
+        "amount",
+        "settlement",
+        "turnoverratio",
+    }
     if raw.empty or not required.issubset(raw.columns):
         raise ValueError("新浪全市场快照为空或缺少关键字段，请稍后重试。")
     daily = raw.rename(
         columns={
-            "代码": "symbol",
-            "今开": "open",
-            "最高": "high",
-            "最低": "low",
-            "最新价": "close",
-            "成交量": "volume",
-            "成交额": "amount",
+            "trade": "close",
+            "turnoverratio": "turnover",
         }
-    )
+    ).copy()
     daily["symbol"] = daily["symbol"].astype(str).str[-6:]
     daily["volume"] = pd.to_numeric(daily["volume"], errors="coerce") / 100
-    daily["turnover"] = np.nan
     daily["date"] = pd.Timestamp(day)
-    return clean_daily(daily)
+    return clean_daily(daily, keep_columns=("settlement",))
 
 
 @lru_cache(maxsize=1)
@@ -333,10 +412,54 @@ def update_history(
             ).fetchall()
         }
         pending = symbols - current
+        adjusted_symbols = []
         if pending:
+            days = trading_days_through(end)
+            previous_days = [item for item in days if item < end]
+            previous_day = previous_days[-1] if previous_days else None
+            latest_before_end = connection.execute(
+                "SELECT max(date) FROM daily_prices WHERE date < ?", [end]
+            ).fetchone()[0]
+            if (
+                previous_day is not None
+                and latest_before_end is not None
+                and latest_before_end < previous_day
+            ):
+                raise ValueError(
+                    f"数据库最新日线为 {latest_before_end}，距离 {end} 缺少中间交易日"
+                    f"（上一交易日为 {previous_day}），快照无法补齐缺口，请先运行 init 补齐日线。"
+                )
             daily = get_daily_snapshot(end)
-            daily = daily.loc[daily.symbol.isin(pending)]
-            database.save_daily(connection, daily)
+            daily = daily.loc[daily.symbol.isin(pending)].copy()
+            if not daily.empty:
+                anchors = database.load_latest_price_anchors(connection, end)
+                daily = daily.merge(anchors, on="symbol", how="left")
+                daily["prev_adj_factor"] = daily["prev_adj_factor"].fillna(1.0)
+                ex_rights = (
+                    daily["prev_close"].gt(0)
+                    & daily["settlement"].gt(0)
+                    & (
+                        (daily["settlement"] - daily["prev_close"]).abs()
+                        >= EX_RIGHTS_PRICE_TOLERANCE
+                    )
+                )
+                daily["adj_factor"] = np.where(
+                    ex_rights,
+                    daily["prev_adj_factor"]
+                    * (daily["prev_close"] / daily["settlement"]),
+                    daily["prev_adj_factor"],
+                )
+                adjusted_symbols = sorted(daily.loc[ex_rights, "symbol"].tolist())
+                for row in daily.loc[ex_rights].itertuples(index=False):
+                    logger.info(
+                        "检测到除权除息 %s：上日收盘 %.4f -> 除权参考价 %.4f，累计复权因子 %.6f -> %.6f",
+                        row.symbol,
+                        row.prev_close,
+                        row.settlement,
+                        row.prev_adj_factor,
+                        row.adj_factor,
+                    )
+                database.save_daily(connection, daily)
         else:
             daily = pd.DataFrame()
         saved_symbols = set(daily.symbol) if not daily.empty else set()
@@ -347,13 +470,15 @@ def update_history(
         result = {
             "date": end.isoformat(),
             "saved": len(saved_symbols),
+            "adjusted": adjusted_symbols,
             "failed": failures,
             "skipped": len(current & symbols),
         }
         database.save_state(update=result)
         logger.info(
-            "快照更新完成：新增 %s，缺失 %s，已存在 %s",
+            "快照更新完成：新增 %s，除权复权 %s，缺失 %s，已存在 %s",
             result["saved"],
+            len(adjusted_symbols),
             len(failures),
             result["skipped"],
         )
@@ -408,7 +533,7 @@ def update_history(
                 failures[symbol] = str(exc)
                 logger.warning("%s 日线下载失败：%s", symbol, exc, exc_info=True)
                 continue
-            database.save_daily(connection, history)
+            database.save_daily(connection, history, stitch_qfq=True)
             saved += 1
             if saved % 100 == 0:
                 logger.info("已保存 %s/%s 只股票日线", saved, len(symbols))

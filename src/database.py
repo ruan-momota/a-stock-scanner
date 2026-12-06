@@ -11,7 +11,8 @@ from src import config
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS daily_prices (
     symbol VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
-    volume DOUBLE, amount DOUBLE, turnover DOUBLE, PRIMARY KEY (symbol, date)
+    volume DOUBLE, amount DOUBLE, turnover DOUBLE, adj_factor DOUBLE DEFAULT 1.0,
+    PRIMARY KEY (symbol, date)
 );
 CREATE TABLE IF NOT EXISTS stock_pool (
     date DATE, symbol VARCHAR, name VARCHAR, close DOUBLE, position_120 DOUBLE,
@@ -27,6 +28,18 @@ CREATE TABLE IF NOT EXISTS signals (
     timestamp TIMESTAMP, symbol VARCHAR, name VARCHAR, priority_score DOUBLE, note VARCHAR
 );
 """
+DAILY_COLUMNS = [
+    "symbol",
+    "date",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "amount",
+    "turnover",
+    "adj_factor",
+]
 POOL_COLUMNS = [
     "date",
     "symbol",
@@ -58,6 +71,9 @@ def connect():
     config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = duckdb.connect(str(config.DB_PATH))
     connection.execute(SCHEMA)
+    connection.execute(
+        "ALTER TABLE daily_prices ADD COLUMN IF NOT EXISTS adj_factor DOUBLE DEFAULT 1.0"
+    )
     return connection
 
 
@@ -77,22 +93,117 @@ def save_state(**changes):
     temporary.replace(path)
 
 
-def save_daily(connection, daily: pd.DataFrame):
+def save_daily(connection, daily: pd.DataFrame, *, stitch_qfq: bool = False):
     if daily.empty:
         return
+    rows = daily.copy()
+    if "adj_factor" not in rows.columns:
+        rows["adj_factor"] = 1.0
+    else:
+        rows["adj_factor"] = pd.to_numeric(rows["adj_factor"], errors="coerce").fillna(
+            1.0
+        )
+    rows = rows[DAILY_COLUMNS]
     with connection.cursor() as cursor:
-        cursor.register("incoming", daily)
+        cursor.begin()
+        if stitch_qfq:
+            for symbol, group in rows.groupby("symbol", sort=False):
+                first = group.sort_values("date").iloc[0]
+                first_date = first["date"]
+                new_close = float(first["close"])
+                anchor = cursor.execute(
+                    """SELECT close,
+                              CASE WHEN adj_factor > 0 THEN adj_factor ELSE 1.0 END
+                       FROM daily_prices
+                       WHERE symbol = ? AND date = ?""",
+                    [symbol, first_date],
+                ).fetchone()
+                if anchor and anchor[0] > 0 and anchor[1] > 0 and new_close > 0:
+                    ratio = new_close / (anchor[0] * anchor[1])
+                    if abs(ratio - 1.0) > 1e-6:
+                        cursor.execute(
+                            """UPDATE daily_prices
+                               SET adj_factor = (
+                                   CASE WHEN adj_factor > 0 THEN adj_factor ELSE 1.0 END
+                               ) * ?
+                               WHERE symbol = ? AND date < ?""",
+                            [ratio, symbol, first_date],
+                        )
+        cursor.register("incoming", rows)
         cursor.execute(
             "INSERT OR REPLACE INTO daily_prices BY NAME SELECT * FROM incoming"
         )
+        cursor.commit()
 
 
-def load_daily(connection, symbol: str | None = None) -> pd.DataFrame:
+def load_daily(
+    connection,
+    symbol: str | None = None,
+    *,
+    end_date: date | None = None,
+    adjusted: bool = True,
+) -> pd.DataFrame:
+    conditions = []
+    params = []
     if symbol is not None:
+        conditions.append("symbol = ?")
+        params.append(symbol)
+    if end_date is not None:
+        conditions.append("date <= ?")
+        params.append(end_date)
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    if not adjusted:
         return connection.execute(
-            "SELECT * FROM daily_prices WHERE symbol = ? ORDER BY date", [symbol]
+            f"""SELECT symbol, date, open, high, low, close, volume, amount, turnover,
+                       CASE WHEN adj_factor > 0 THEN adj_factor ELSE 1.0 END AS adj_factor
+                FROM daily_prices {where}
+                ORDER BY symbol, date""",
+            params,
         ).df()
-    return connection.execute("SELECT * FROM daily_prices ORDER BY symbol, date").df()
+    return connection.execute(
+        f"""WITH scoped AS (
+                SELECT symbol, date, open, high, low, close, volume, amount, turnover,
+                       CASE WHEN adj_factor > 0 THEN adj_factor ELSE 1.0 END AS eff_factor
+                FROM daily_prices {where}
+            ),
+            anchored AS (
+                SELECT *,
+                       first_value(eff_factor) OVER (
+                           PARTITION BY symbol ORDER BY date DESC
+                       ) AS latest_factor
+                FROM scoped
+            )
+            SELECT symbol,
+                   date,
+                   open * (eff_factor / latest_factor) AS open,
+                   high * (eff_factor / latest_factor) AS high,
+                   low * (eff_factor / latest_factor) AS low,
+                   close * (eff_factor / latest_factor) AS close,
+                   volume,
+                   amount,
+                   turnover,
+                   eff_factor AS adj_factor
+            FROM anchored
+            ORDER BY symbol, date""",
+        params,
+    ).df()
+
+
+def load_latest_price_anchors(connection, before_date: date) -> pd.DataFrame:
+    """读取每个标的在指定日期之前的最近收盘价及累计复权因子。"""
+    return connection.execute(
+        """SELECT symbol,
+                  max(date) AS prev_date,
+                  arg_max(close, date) AS prev_close,
+                  arg_max(
+                      CASE WHEN adj_factor > 0 THEN adj_factor ELSE 1.0 END,
+                      date
+                  ) AS prev_adj_factor
+           FROM daily_prices
+           WHERE date < ?
+           GROUP BY symbol""",
+        [before_date],
+    ).df()
 
 
 def save_pool(connection, pool: pd.DataFrame, day: date):
@@ -121,24 +232,41 @@ def load_quote_baselines(connection, symbols: list[str], day: date) -> pd.DataFr
     with connection.cursor() as cursor:
         cursor.register("selected_symbols", selected)
         return cursor.execute(
-            """WITH ranked AS (
-                   SELECT d.symbol, d.volume, d.turnover,
+            """WITH volume_ranked AS (
+                   SELECT d.symbol, d.volume,
                           row_number() OVER (
                               PARTITION BY d.symbol ORDER BY d.date DESC
                           ) AS recency
                    FROM daily_prices d
                    JOIN selected_symbols s USING (symbol)
                    WHERE d.date <= ?
+               ),
+               turnover_ranked AS (
+                   SELECT d.symbol, d.volume / d.turnover AS ratio,
+                          row_number() OVER (
+                              PARTITION BY d.symbol ORDER BY d.date DESC
+                          ) AS recency
+                   FROM daily_prices d
+                   JOIN selected_symbols s USING (symbol)
+                   WHERE d.date <= ? AND d.turnover > 0
+               ),
+               avg_vol AS (
+                   SELECT symbol, avg(volume) AS avg_volume_20
+                   FROM volume_ranked
+                   WHERE recency <= 20
+                   GROUP BY symbol
+               ),
+               vpt AS (
+                   SELECT symbol, median(ratio) AS volume_per_turnover
+                   FROM turnover_ranked
+                   WHERE recency <= 120
+                   GROUP BY symbol
                )
-               SELECT symbol,
-                      avg(volume) FILTER (WHERE recency <= 20) AS avg_volume_20,
-                      median(volume / turnover) FILTER (
-                          WHERE recency <= 120 AND turnover > 0
-                      ) AS volume_per_turnover
-               FROM ranked
-               WHERE recency <= 120
-               GROUP BY symbol""",
-            [day],
+               SELECT s.symbol, a.avg_volume_20, v.volume_per_turnover
+               FROM selected_symbols s
+               LEFT JOIN avg_vol a USING (symbol)
+               LEFT JOIN vpt v USING (symbol)""",
+            [day, day],
         ).df()
 
 
