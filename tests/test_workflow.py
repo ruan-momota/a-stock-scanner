@@ -161,3 +161,51 @@ def test_page_scan_detail_and_mode_switch(tmp_path, monkeypatch):
     app.number_input[0].set_value(2.1).run()
     assert len(calls) == 3
     assert not app.error and not app.exception
+
+
+def test_page_maintenance_buttons_and_backtest_tab(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
+    daily = history(180)
+    daily.loc[119, "volume"] = 200.0
+    day = daily.date.iloc[-1].date()
+    monkeypatch.setattr(scanner, "last_completed_day", lambda _: day)
+    updates = []
+
+    def fake_update(connection, end, *, initialize=False, source=None, progress=None):
+        updates.append((end, initialize))
+        if progress is not None:
+            progress(1, 1, "完成")
+        result = {
+            "date": end.isoformat(),
+            "saved": 1,
+            "adjusted": [],
+            "failed": {},
+            "skipped": 0,
+        }
+        database.save_state(update=result)
+        return result
+
+    monkeypatch.setattr(data_source, "update_history", fake_update)
+    with database.connect() as connection:
+        database.save_daily(connection, daily)
+        database.save_stocks(
+            connection, [{"symbol": "600000", "name": "测试股票", "market": "沪市主板"}]
+        )
+
+    app = AppTest.from_file(str(config.ROOT / "app.py")).run(timeout=15)
+    assert not app.exception
+    app.button(key="btn_update_and_pool").click().run(timeout=15)
+    assert updates == [(day, False)]
+    assert database.load_state().get("pool_date") == day.isoformat()
+    assert not app.error and not app.exception
+
+    app.button(key="btn_run_backtest").click().run(timeout=15)
+    assert (tmp_path / "backtest" / "summary.csv").exists()
+    assert not app.error and not app.exception
+
+    app.sidebar.radio[0].set_value("自动").run(timeout=15)
+    assert app.button(key="btn_update_and_pool").disabled
+    assert app.button(key="btn_init_history").disabled
+    assert app.button(key="btn_run_backtest").disabled

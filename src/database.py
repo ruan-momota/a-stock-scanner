@@ -1,4 +1,4 @@
-"""四张业务表；旁边的 JSON 仅保存股票名单和最近一次运行状态。"""
+"""业务表存储；旁边的 JSON 仅保存轻量运行状态。"""
 
 import json
 from datetime import date, datetime
@@ -9,6 +9,9 @@ import pandas as pd
 from src import config
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS stocks (
+    symbol VARCHAR PRIMARY KEY, name VARCHAR, market VARCHAR
+);
 CREATE TABLE IF NOT EXISTS daily_prices (
     symbol VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
     volume DOUBLE, amount DOUBLE, turnover DOUBLE, adj_factor DOUBLE DEFAULT 1.0,
@@ -28,6 +31,7 @@ CREATE TABLE IF NOT EXISTS signals (
     timestamp TIMESTAMP, symbol VARCHAR, name VARCHAR, priority_score DOUBLE, note VARCHAR
 );
 """
+STOCK_COLUMNS = ["symbol", "name", "market"]
 DAILY_COLUMNS = [
     "symbol",
     "date",
@@ -84,13 +88,59 @@ def load_state() -> dict:
 
 def save_state(**changes):
     state = load_state()
-    state.update(changes)
+    for key, value in changes.items():
+        if value is None:
+            state.pop(key, None)
+        else:
+            state[key] = value
     path = config.DB_PATH.with_suffix(".json")
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
         json.dumps(state, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
     )
     temporary.replace(path)
+
+
+def save_stocks(connection, stocks: pd.DataFrame | list[dict]):
+    frame = stocks.copy() if isinstance(stocks, pd.DataFrame) else pd.DataFrame(stocks)
+    if frame.empty:
+        frame = pd.DataFrame(columns=STOCK_COLUMNS)
+    else:
+        for column in STOCK_COLUMNS:
+            if column not in frame.columns:
+                frame[column] = ""
+        frame = frame[STOCK_COLUMNS].drop_duplicates("symbol")
+    with connection.cursor() as cursor:
+        cursor.begin()
+        cursor.execute("DELETE FROM stocks")
+        if not frame.empty:
+            cursor.register("incoming", frame)
+            cursor.execute("INSERT INTO stocks BY NAME SELECT * FROM incoming")
+        cursor.commit()
+    if "stocks" in load_state():
+        save_state(stocks=None)
+
+
+def load_stocks(connection) -> pd.DataFrame:
+    rows = connection.execute(
+        "SELECT symbol, name, market FROM stocks ORDER BY symbol"
+    ).df()
+    if not rows.empty:
+        return rows
+    legacy = load_state().get("stocks")
+    if legacy:
+        save_stocks(connection, legacy)
+        return connection.execute(
+            "SELECT symbol, name, market FROM stocks ORDER BY symbol"
+        ).df()
+    return rows
+
+
+def stock_count(connection) -> int:
+    count = connection.execute("SELECT count(*) FROM stocks").fetchone()[0]
+    if count > 0:
+        return int(count)
+    return len(load_stocks(connection))
 
 
 def save_daily(connection, daily: pd.DataFrame, *, stitch_qfq: bool = False):
@@ -141,6 +191,7 @@ def load_daily(
     symbol: str | None = None,
     *,
     end_date: date | None = None,
+    tail_days: int | None = None,
     adjusted: bool = True,
 ) -> pd.DataFrame:
     conditions = []
@@ -152,11 +203,26 @@ def load_daily(
         conditions.append("date <= ?")
         params.append(end_date)
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    tail_clause = ""
+    if tail_days is not None:
+        tail_clause = "WHERE recency <= ?"
+        params.append(tail_days)
     if not adjusted:
         return connection.execute(
-            f"""SELECT symbol, date, open, high, low, close, volume, amount, turnover,
-                       CASE WHEN adj_factor > 0 THEN adj_factor ELSE 1.0 END AS adj_factor
-                FROM daily_prices {where}
+            f"""WITH scoped AS (
+                    SELECT symbol, date, open, high, low, close, volume, amount,
+                           turnover,
+                           CASE WHEN adj_factor > 0 THEN adj_factor ELSE 1.0 END
+                               AS adj_factor,
+                           row_number() OVER (
+                               PARTITION BY symbol ORDER BY date DESC
+                           ) AS recency
+                    FROM daily_prices {where}
+                )
+                SELECT symbol, date, open, high, low, close, volume, amount,
+                       turnover, adj_factor
+                FROM scoped
+                {tail_clause}
                 ORDER BY symbol, date""",
             params,
         ).df()
@@ -170,7 +236,10 @@ def load_daily(
                 SELECT *,
                        first_value(eff_factor) OVER (
                            PARTITION BY symbol ORDER BY date DESC
-                       ) AS latest_factor
+                       ) AS latest_factor,
+                       row_number() OVER (
+                           PARTITION BY symbol ORDER BY date DESC
+                       ) AS recency
                 FROM scoped
             )
             SELECT symbol,
@@ -184,6 +253,7 @@ def load_daily(
                    turnover,
                    eff_factor AS adj_factor
             FROM anchored
+            {tail_clause}
             ORDER BY symbol, date""",
         params,
     ).df()

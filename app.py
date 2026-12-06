@@ -1,14 +1,16 @@
-"""个人使用的实时扫描及个股详情页面。"""
+"""个人使用的实时扫描、数据维护及历史回测页面。"""
 
+import json
 import logging
 import time
 from datetime import datetime
 
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from src import config, database, scanner
+from src import backtest, config, data_source, database, scanner
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +21,19 @@ mode = st.sidebar.radio("扫描模式", ["手动", "自动"])
 if st.session_state.get("previous_mode") != mode:
     st.session_state.next_scan = 0.0
     st.session_state.previous_mode = mode
+
+
+def show_maintenance_notice():
+    notice = st.session_state.pop("maintenance_notice", None)
+    if not notice:
+        return
+    level, message = notice
+    if level == "success":
+        st.success(message)
+    elif level == "warning":
+        st.warning(message)
+    else:
+        st.error(message)
 
 
 def show_detail(connection, row):
@@ -42,7 +57,7 @@ def show_detail(connection, row):
         f"比 120 日高点低 {-row.drawdown_120:.1%}；"
         f"距 60 日低点上涨 {row.distance_low_60:.1%}；量比 {row.volume_ratio:.2f}。"
     )
-    history = database.load_daily(connection, row.symbol)
+    history = database.load_daily(connection, row.symbol, tail_days=180)
     if history.empty:
         st.info("暂无历史日线。")
         return
@@ -117,7 +132,7 @@ def dashboard():
                 f"上次成功扫描：{metadata.get('timestamp', '尚未扫描')}（上海时间）"
             )
             if not database.load_state().get("pool_date"):
-                st.info("请先在终端运行 init 和 pool，再打开页面扫描。")
+                st.info("还没有低位股票池，可在左侧“数据维护”点击更新并建池。")
             filters = st.columns(4)
             ratio = filters[0].number_input(
                 "最低量比",
@@ -211,4 +226,222 @@ def dashboard():
         st.error(f"无法读取数据：{exc}。请关闭其他命令行或页面进程后重试。")
 
 
-dashboard()
+def _load_saved_backtest():
+    output = config.DB_PATH.parent / "backtest"
+    summary_path = output / "summary.csv"
+    excursions_path = output / "excursions.json"
+    if not summary_path.exists() or not excursions_path.exists():
+        return None
+    summary = pd.read_csv(summary_path)
+    excursions = json.loads(excursions_path.read_text(encoding="utf-8"))
+    return summary, excursions
+
+
+def render_backtest_tab(current_mode: str):
+    st.caption("基于收盘日线近似统计历史收益分布，不等同于盘中实时成交效果。")
+    controls = st.columns(3)
+    clv_min = controls[0].selectbox(
+        "CLV 下限",
+        [None, 0.6, 0.8],
+        format_func=lambda value: "不限" if value is None else f"> {value}",
+        key="bt_clv_min",
+    )
+    turnover_min = controls[1].number_input(
+        "最低换手率（%，0 表示不限）",
+        min_value=0.0,
+        value=0.0,
+        step=0.5,
+        key="bt_turnover_min",
+    )
+    position_max = controls[2].number_input(
+        "最大120日价格位置",
+        min_value=0.01,
+        max_value=1.0,
+        value=config.BOTTOM_POSITION_MAX,
+        step=0.05,
+        key="bt_position_max",
+    )
+    run_clicked = st.button(
+        "运行历史回测",
+        disabled=current_mode == "自动",
+        key="btn_run_backtest",
+    )
+    if run_clicked:
+        try:
+            with (
+                st.spinner("正在计算历史日线回测..."),
+                database.connect() as connection,
+            ):
+                summary, excursions, output = backtest.run_and_export(
+                    connection,
+                    clv_min=clv_min,
+                    turnover_min=turnover_min if turnover_min > 0 else None,
+                    position_max=position_max,
+                )
+            st.session_state.backtest_result = (summary, excursions)
+            st.success(f"回测完成，结果已导出至 {output}。")
+        except Exception as exc:
+            logger.exception("页面回测失败")
+            st.error(f"回测失败：{exc}")
+    cached = st.session_state.get("backtest_result") or _load_saved_backtest()
+    if cached is None:
+        st.info("暂无回测结果，点击上方“运行历史回测”即可生成。")
+        return
+    summary, excursions = cached
+    stats = st.columns(4)
+    stats[0].metric("信号总数", excursions.get("信号数", 0))
+    stats[1].metric("完整20日样本", excursions.get("完整20日样本数", 0))
+    mfe = excursions.get("平均MFE")
+    mae = excursions.get("平均MAE")
+    stats[2].metric(
+        "未来20日平均 MFE",
+        f"{mfe:.2%}" if mfe is not None and not pd.isna(mfe) else "—",
+    )
+    stats[3].metric(
+        "未来20日平均 MAE",
+        f"{mae:.2%}" if mae is not None and not pd.isna(mae) else "—",
+    )
+    display = summary.copy()
+    for column in ("平均收益", "收益中位数", "上涨比例", "下跌比例"):
+        if column in display.columns:
+            display[column] = display[column].map(
+                lambda value: "—" if pd.isna(value) else f"{value:.2%}"
+            )
+    st.dataframe(display, hide_index=True, width="stretch")
+
+
+def _format_update_summary(result: dict, *, pool_size: int | None = None) -> str:
+    parts = [
+        f"日期 {result['date']}",
+        f"新增 {result['saved']} 只",
+        f"跳过 {result['skipped']} 只",
+    ]
+    adjusted = result.get("adjusted") or []
+    if adjusted:
+        parts.append(f"除权复权 {len(adjusted)} 只")
+    failed = result.get("failed") or {}
+    if failed:
+        parts.append(f"缺失/失败 {len(failed)} 只")
+    if pool_size is not None:
+        parts.append(f"低位池 {pool_size} 只")
+    return "，".join(parts)
+
+
+def render_maintenance_sidebar(current_mode: str):
+    st.sidebar.divider()
+    st.sidebar.subheader("数据维护")
+    state = database.load_state()
+    total_stocks = 0
+    try:
+        with database.connect() as connection:
+            total_stocks = database.stock_count(connection)
+    except Exception as exc:
+        logger.exception("侧边栏读取状态失败")
+        st.sidebar.error(f"读取状态失败：{exc}")
+    update_info = state.get("update", {})
+    st.sidebar.caption(
+        f"标的：{total_stocks} 只 · "
+        f"最近更新：{update_info.get('date', '尚未更新')} · "
+        f"股票池：{state.get('pool_date', '尚未生成')}"
+    )
+    disabled = current_mode == "自动"
+    if disabled:
+        st.sidebar.info("请先切回“手动”模式再执行数据维护。")
+
+    update_and_pool = st.sidebar.button(
+        "一键更新并建池",
+        type="primary",
+        disabled=disabled,
+        use_container_width=True,
+        key="btn_update_and_pool",
+    )
+    col_update, col_pool = st.sidebar.columns(2)
+    update_only = col_update.button(
+        "更新日线",
+        disabled=disabled,
+        use_container_width=True,
+        key="btn_update_only",
+    )
+    pool_only = col_pool.button(
+        "生成股票池",
+        disabled=disabled,
+        use_container_width=True,
+        key="btn_build_pool",
+    )
+    with st.sidebar.expander("初始化 / 补齐历史日线"):
+        st.caption(
+            "首次使用或漏更超过 1 个交易日时使用；支持断点续传，会自动跳过已有最新日期的股票。"
+        )
+        auto_pool = st.checkbox(
+            "完成后自动生成股票池", value=True, key="chk_init_auto_pool"
+        )
+        init_clicked = st.button(
+            "初始化 / 补齐近 250 日日线",
+            disabled=disabled,
+            use_container_width=True,
+            key="btn_init_history",
+        )
+
+    if not (update_and_pool or update_only or pool_only or init_clicked):
+        return
+
+    progress_bar = st.sidebar.progress(0.0, text="正在准备执行...")
+
+    def on_progress(done: int, total: int, message: str):
+        ratio = min(max(done / max(total, 1), 0.0), 1.0)
+        progress_bar.progress(ratio, text=message)
+
+    try:
+        day = scanner.last_completed_day(datetime.now(config.TIMEZONE))
+        with database.connect() as connection:
+            if update_and_pool or update_only:
+                result = data_source.update_history(
+                    connection, day, initialize=False, progress=on_progress
+                )
+                pool_size = None
+                if update_and_pool:
+                    progress_bar.progress(0.95, text="正在生成低位股票池...")
+                    pool = scanner.build_pool(connection, day)
+                    pool_size = len(pool)
+                level = "warning" if result.get("failed") else "success"
+                prefix = "一键更新并建池完成" if update_and_pool else "日线快照更新完成"
+                st.session_state.maintenance_notice = (
+                    level,
+                    f"{prefix}：{_format_update_summary(result, pool_size=pool_size)}。",
+                )
+            elif pool_only:
+                progress_bar.progress(0.5, text=f"正在生成 {day} 低位股票池...")
+                pool = scanner.build_pool(connection, day)
+                st.session_state.maintenance_notice = (
+                    "success",
+                    f"已生成 {day} 低位股票池，共 {len(pool)} 只。",
+                )
+            elif init_clicked:
+                result = data_source.update_history(
+                    connection, day, initialize=True, progress=on_progress
+                )
+                pool_size = None
+                if auto_pool:
+                    progress_bar.progress(0.98, text="正在生成低位股票池...")
+                    pool = scanner.build_pool(connection, day)
+                    pool_size = len(pool)
+                level = "warning" if result.get("failed") else "success"
+                st.session_state.maintenance_notice = (
+                    level,
+                    f"历史日线初始化/补齐完成：{_format_update_summary(result, pool_size=pool_size)}。",
+                )
+    except Exception as exc:
+        logger.exception("页面数据维护失败")
+        st.session_state.maintenance_notice = ("error", f"执行失败：{exc}")
+    finally:
+        progress_bar.empty()
+    st.rerun()
+
+
+show_maintenance_notice()
+tab_scan, tab_backtest = st.tabs(["实时扫描", "历史回测"])
+with tab_scan:
+    dashboard()
+with tab_backtest:
+    render_backtest_tab(mode)
+render_maintenance_sidebar(mode)

@@ -47,7 +47,7 @@ uv run ruff format --check .
 | 路径 | 职责说明 |
 | :--- | :--- |
 | `main.py` | CLI 入口，解析 `init` / `update` / `pool` / `scan` / `backtest` 子命令与参数校验 |
-| `app.py` | Streamlit 实时看板：手动/自动扫描、四维显示过滤（不改库）、候选表选择与 Plotly 120 日 K 线/MA20/MA60/成交量详情 |
+| `app.py` | Streamlit 实时看板：手动/自动扫描、四维显示过滤（不改库）、个股 120 日 K 线/MA20/MA60/成交量详情、侧边栏数据维护（一键更新并建池/更新日线/生成股票池/初始化补齐，带进度条）及历史回测标签页 |
 | `src/config.py` | 策略阈值、扫描间隔、并发线程数、超时重试、回测窗口及上海时区等全部常量 |
 | `src/data_source.py` | 股票范围过滤、历史日线拉取与清洗、全市场快照增量更新、新浪 100 只/批实时行情拉取及盘中量比/换手率估算 |
 | `src/database.py` | DuckDB 建表与读写接口，以及同目录状态文件 `data/market.json` 的原子读写 |
@@ -88,12 +88,13 @@ uv run ruff format --check .
 
 ## 5. 存储结构与关键约束（开发必读）
 
-- **DuckDB 四张表（`src/database.py`）**：
-  - `daily_prices (symbol, date, open, high, low, close, volume, amount, turnover, adj_factor)`，主键 `(symbol, date)`；`adj_factor` 默认 `1.0`（老库打开时自动 `ALTER TABLE` 迁移），`load_daily(..., adjusted=True)` 通过 `price * (adj_factor / latest_adj_factor)` 动态计算前复权价格。
+- **DuckDB 五张表（`src/database.py`）**：
+  - `stocks (symbol, name, market)`，主键 `symbol`；保存合格股票名单（老库如仍在 `market.json` 中会自动迁移并清理 JSON）。
+  - `daily_prices (symbol, date, open, high, low, close, volume, amount, turnover, adj_factor)`，主键 `(symbol, date)`；`adj_factor` 默认 `1.0`（老库打开时自动 `ALTER TABLE` 迁移），`load_daily(..., end_date=..., tail_days=..., adjusted=True)` 支持按截止日与最近窗口截断并动态计算前复权价格。
   - `stock_pool (date, symbol, name, close, position_120, drawdown_120, distance_low_60, bottom_score)`，主键 `(date, symbol)`
   - `scan_results (timestamp, symbol, name, price, change_pct, amount, volume_ratio, turnover, day_high, day_low, clv, bottom_score, priority_score)`，主键 `(timestamp, symbol)`
   - `signals (timestamp, symbol, name, priority_score, note)`：预留人工关注记录表，当前未在 UI 暴露写入入口。
-- **状态旁路文件 `data/market.json`**：通过写临时文件再 `replace` 原子更新，保存 `stocks`、`history_source`、`update`、`pool_date`、`scan` 元信息。
+- **状态旁路文件 `data/market.json`**：通过写临时文件再 `replace` 原子更新，仅保存轻量元信息 `history_source`、`update`、`pool_date`、`scan`（不再存放 5000+ 股票大列表）。
 - **单进程访问限制**：DuckDB 不允许并发写入/冲突锁定，`app.py`、命令行 `scan`、`update`、`pool`、`backtest` **不要同时运行**。
 - **数据源与单位口径**：
   - 默认且推荐使用 `sina`；一旦库中已有日线，`update_history` 禁止切换 `sina`/`eastmoney`，避免混合前复权口径。

@@ -1,9 +1,7 @@
 """命令行入口，运行前关闭页面及其他扫描进程。"""
 
 import argparse
-import json
 import logging
-import math
 from datetime import datetime
 
 from src import backtest, config, data_source, database, scanner
@@ -58,36 +56,11 @@ def main(argv=None):
                 else:
                     scanner.run_auto_scan(connection)
             elif args.command == "backtest":
-                history = database.load_daily(connection)
-                if history.empty:
-                    raise ValueError("还没有日线数据，请先运行 init。")
-                stocks = database.load_state().get("stocks", [])
-                history = history.loc[
-                    history.symbol.isin([row["symbol"] for row in stocks])
-                ]
-                signals = backtest.historical_signals(
-                    history,
+                summary, excursions, output = backtest.run_and_export(
+                    connection,
                     clv_min=args.clv_min,
                     turnover_min=args.turnover_min,
                     position_max=args.position_max,
-                )
-                summary, excursions = backtest.summarize(signals)
-                output = config.DB_PATH.parent / "backtest"
-                output.mkdir(exist_ok=True)
-                signals.to_csv(output / "signals.csv", index=False)
-                summary.to_csv(output / "summary.csv", index=False)
-                (output / "excursions.json").write_text(
-                    json.dumps(
-                        {
-                            key: None
-                            if isinstance(value, float) and math.isnan(value)
-                            else value
-                            for key, value in excursions.items()
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                        allow_nan=False,
-                    )
                 )
                 print(summary.to_string(index=False))
                 print(excursions)

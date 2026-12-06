@@ -5,7 +5,9 @@ import json
 import logging
 import math
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from functools import lru_cache
 
@@ -60,6 +62,16 @@ SINA_SNAPSHOT_HEADERS = {
     "User-Agent": "Mozilla/5.0",
 }
 EX_RIGHTS_PRICE_TOLERANCE = 0.005
+_THREAD_LOCAL = threading.local()
+
+
+def _quote_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "quote_session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update(SINA_QUOTE_HEADERS)
+        _THREAD_LOCAL.quote_session = session
+    return session
 
 
 def request(function, **kwargs):
@@ -105,7 +117,7 @@ def _get_sina_quote_batch(symbols: list[str]) -> pd.DataFrame:
     codes = [("sh" if symbol.startswith("6") else "sz") + symbol for symbol in symbols]
 
     def download():
-        response = requests.get(
+        response = _quote_session().get(
             f"{SINA_QUOTE_URL}?list={','.join(codes)}",
             headers=SINA_QUOTE_HEADERS,
             timeout=config.REQUEST_TIMEOUT_SECONDS,
@@ -133,10 +145,16 @@ def get_realtime_quotes(
     symbols = list(dict.fromkeys(str(symbol).zfill(6) for symbol in symbols))
     if not symbols:
         return pd.DataFrame(columns=REALTIME_COLUMNS)
-    frames = [
-        _get_sina_quote_batch(symbols[index : index + config.SINA_QUOTE_BATCH_SIZE])
+    batches = [
+        symbols[index : index + config.SINA_QUOTE_BATCH_SIZE]
         for index in range(0, len(symbols), config.SINA_QUOTE_BATCH_SIZE)
     ]
+    workers = min(config.QUOTE_WORKERS, len(batches))
+    if workers <= 1:
+        frames = [_get_sina_quote_batch(batch) for batch in batches]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            frames = list(executor.map(_get_sina_quote_batch, batches))
     quotes = pd.concat(frames, ignore_index=True)
     if quotes.empty:
         raise ValueError("新浪实时行情为空，请稍后重试。")
@@ -289,7 +307,7 @@ def _decode_sina_json(text: str):
         return demjson.decode(text)
 
 
-def _fetch_sina_snapshot_raw() -> pd.DataFrame:
+def _fetch_sina_snapshot_raw(progress=None) -> pd.DataFrame:
     with requests.Session() as session:
         session.headers.update(SINA_SNAPSHOT_HEADERS)
 
@@ -331,13 +349,19 @@ def _fetch_sina_snapshot_raw() -> pd.DataFrame:
             frame = request(fetch_page)
             if not frame.empty:
                 frames.append(frame)
+            if progress is not None:
+                progress(page, pages, f"正在拉取全市场快照（{page}/{pages} 页）")
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)
 
 
-def get_daily_snapshot(day: date) -> pd.DataFrame:
-    raw = _fetch_sina_snapshot_raw()
+def get_daily_snapshot(day: date, *, progress=None) -> pd.DataFrame:
+    raw = (
+        _fetch_sina_snapshot_raw(progress=progress)
+        if progress is not None
+        else _fetch_sina_snapshot_raw()
+    )
     required = {
         "symbol",
         "open",
@@ -380,11 +404,14 @@ def trading_days_through(day: date) -> list[date]:
 
 
 def update_history(
-    connection, end: date, *, initialize: bool = False, source: str | None = None
+    connection,
+    end: date,
+    *,
+    initialize: bool = False,
+    source: str | None = None,
+    progress=None,
 ) -> dict:
     """初始化历史数据，或用新浪全市场快照追加一个交易日。"""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     from src import database
 
     state = database.load_state()
@@ -401,10 +428,10 @@ def update_history(
         )
 
     if not initialize:
-        stocks = state.get("stocks", [])
-        if not stocks or not has_prices:
+        stocks = database.load_stocks(connection)
+        if stocks.empty or not has_prices:
             raise ValueError("还没有历史数据，请先运行 init。")
-        symbols = {row["symbol"] for row in stocks}
+        symbols = set(stocks["symbol"])
         current = {
             row[0]
             for row in connection.execute(
@@ -429,7 +456,7 @@ def update_history(
                     f"数据库最新日线为 {latest_before_end}，距离 {end} 缺少中间交易日"
                     f"（上一交易日为 {previous_day}），快照无法补齐缺口，请先运行 init 补齐日线。"
                 )
-            daily = get_daily_snapshot(end)
+            daily = get_daily_snapshot(end, progress=progress)
             daily = daily.loc[daily.symbol.isin(pending)].copy()
             if not daily.empty:
                 anchors = database.load_latest_price_anchors(connection, end)
@@ -504,9 +531,11 @@ def update_history(
         len(symbols),
         skipped,
     )
-    database.save_state(stocks=stocks.to_dict("records"), history_source=source)
+    database.save_stocks(connection, stocks)
+    database.save_state(history_source=source)
     failures = {}
     saved = 0
+    completed = 0
 
     def download(symbol):
         try:
@@ -527,16 +556,23 @@ def update_history(
         futures = {executor.submit(download, symbol): symbol for symbol in symbols}
         for future in as_completed(futures):
             symbol = futures[future]
+            completed += 1
             try:
                 history = future.result()
             except Exception as exc:
                 failures[symbol] = str(exc)
                 logger.warning("%s 日线下载失败：%s", symbol, exc, exc_info=True)
-                continue
-            database.save_daily(connection, history, stitch_qfq=True)
-            saved += 1
-            if saved % 100 == 0:
-                logger.info("已保存 %s/%s 只股票日线", saved, len(symbols))
+            else:
+                database.save_daily(connection, history, stitch_qfq=True)
+                saved += 1
+                if saved % 100 == 0:
+                    logger.info("已保存 %s/%s 只股票日线", saved, len(symbols))
+            if progress is not None and symbols:
+                progress(
+                    completed,
+                    len(symbols),
+                    f"已处理 {completed}/{len(symbols)} 只股票（成功 {saved}，失败 {len(failures)}）",
+                )
     result = {
         "date": end.isoformat(),
         "saved": saved,

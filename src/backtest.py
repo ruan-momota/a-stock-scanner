@@ -1,8 +1,12 @@
 """日线近似验证，统计价格变化而非实际交易收益。"""
 
+import json
+import math
+from pathlib import Path
+
 import pandas as pd
 
-from src import config, features
+from src import config, database, features
 
 
 def historical_signals(history, *, clv_min=None, turnover_min=None, position_max=None):
@@ -50,3 +54,41 @@ def summarize(signals):
         "平均MFE": excursions.mfe_20d.mean(),
         "平均MAE": excursions.mae_20d.mean(),
     }
+
+
+def run_and_export(
+    connection,
+    *,
+    clv_min: float | None = None,
+    turnover_min: float | None = None,
+    position_max: float | None = None,
+) -> tuple[pd.DataFrame, dict, Path]:
+    history = database.load_daily(connection)
+    if history.empty:
+        raise ValueError("还没有日线数据，请先运行 init。")
+    stocks = database.load_stocks(connection)
+    history = history.loc[history.symbol.isin(stocks["symbol"])]
+    signals = historical_signals(
+        history,
+        clv_min=clv_min,
+        turnover_min=turnover_min,
+        position_max=position_max,
+    )
+    summary, excursions = summarize(signals)
+    output = config.DB_PATH.parent / "backtest"
+    output.mkdir(exist_ok=True)
+    signals.to_csv(output / "signals.csv", index=False)
+    summary.to_csv(output / "summary.csv", index=False)
+    (output / "excursions.json").write_text(
+        json.dumps(
+            {
+                key: None if isinstance(value, float) and math.isnan(value) else value
+                for key, value in excursions.items()
+            },
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        ),
+        encoding="utf-8",
+    )
+    return summary, excursions, output

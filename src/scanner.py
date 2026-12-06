@@ -35,19 +35,16 @@ def last_completed_day(now: datetime) -> date:
 
 def build_pool(connection, day: date | None = None):
     day = day or last_completed_day(datetime.now(config.TIMEZONE))
-    state = database.load_state()
-    if not state.get("stocks"):
+    stocks = database.load_stocks(connection)
+    if stocks.empty:
         raise ValueError("还没有股票名单，请先运行 init。")
-    history = database.load_daily(connection, end_date=day)
+    history = database.load_daily(connection, end_date=day, tail_days=130)
     if history.empty:
         raise ValueError("还没有日线数据，请先运行 init。")
     daily = features.calculate_daily_features(history)
     pool = daily.loc[
         (daily["date"] == str(day)) & features.low_position_mask(daily)
     ].copy()
-    import pandas as pd
-
-    stocks = pd.DataFrame(state["stocks"])
     pool = pool.merge(stocks[["symbol", "name"]], on="symbol")
     database.save_pool(connection, pool, day)
     logger.info("已生成 %s 股票池，共 %s 只", day, len(pool))

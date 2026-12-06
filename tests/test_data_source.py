@@ -72,7 +72,7 @@ def test_sina_pool_quotes_are_batched_and_metrics_are_estimated(monkeypatch):
     )
     now = pd.Timestamp("2026-09-15 10:30:00", tz=config.TIMEZONE).to_pydatetime()
     quotes = data_source.get_realtime_quotes(["600000", "000001"], baselines, now)
-    assert calls == [["600000"], ["000001"]]
+    assert sorted(calls) == [["000001"], ["600000"]]
     assert quotes.volume.tolist() == [50.0, 50.0]
     assert quotes.volume_ratio.tolist() == [2.0, 2.0]
     assert quotes.turnover.tolist() == [1.0, 1.0]
@@ -94,11 +94,13 @@ def test_sina_quote_request_keeps_batch_separator_and_parses_response(monkeypatc
         def raise_for_status():
             return None
 
-    def get(url, **_):
-        urls.append(url)
-        return Response()
+    class FakeSession:
+        @staticmethod
+        def get(url, **_):
+            urls.append(url)
+            return Response()
 
-    monkeypatch.setattr(data_source.requests, "get", get)
+    monkeypatch.setattr(data_source, "_quote_session", lambda: FakeSession())
     quotes = data_source._get_sina_quote_batch(["600000", "000001"])
     assert urls == [f"{data_source.SINA_QUOTE_URL}?list=sh600000,sz000001"]
     assert quotes.iloc[0].symbol == "600000"
@@ -460,6 +462,20 @@ def test_reinit_stitches_older_adj_factor_and_baselines_survive_nan_turnover(
     assert qfq["close"].tolist() == pytest.approx([5.0] * 140)
     assert baselines.iloc[0]["avg_volume_20"] == pytest.approx(100.0)
     assert baselines.iloc[0]["volume_per_turnover"] == pytest.approx(50.0)
+
+
+def test_legacy_json_stocks_migrates_to_duckdb_and_shrinks_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
+    with database.connect() as connection:
+        database.save_state(
+            history_source="sina",
+            stocks=[{"symbol": "600000", "name": "浦发银行", "market": "沪市主板"}],
+        )
+        assert "stocks" in database.load_state()
+        loaded = database.load_stocks(connection)
+        assert loaded.symbol.tolist() == ["600000"]
+        assert "stocks" not in database.load_state()
+        assert database.stock_count(connection) == 1
 
 
 def test_eastmoney_list_failure_explains_initialization_stage(monkeypatch):
