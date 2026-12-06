@@ -1,4 +1,4 @@
-"""个人使用的实时扫描、数据维护及历史回测页面。"""
+"""个人使用的实时扫描、关注复盘、数据维护及历史回测页面。"""
 
 import json
 import logging
@@ -36,7 +36,49 @@ def show_maintenance_notice():
         st.error(message)
 
 
-def show_detail(connection, row):
+def _append_intraday_bar(
+    history: pd.DataFrame, row, scan_timestamp: str | None
+) -> tuple[pd.DataFrame, bool]:
+    if not scan_timestamp or history.empty:
+        return history, False
+    scan_day = pd.Timestamp(scan_timestamp).normalize()
+    latest_day = pd.to_datetime(history["date"]).max().normalize()
+    if scan_day <= latest_day:
+        return history, False
+    price = float(row.price)
+    day_high = float(row.day_high)
+    day_low = float(row.day_low)
+    if not (price > 0 and day_high > 0 and day_low > 0 and day_high >= day_low):
+        return history, False
+    change_pct = row.change_pct
+    if pd.notna(change_pct) and change_pct > -100:
+        prev_close = price / (1 + float(change_pct) / 100)
+    else:
+        prev_close = float(history.iloc[-1]["close"])
+    intraday_open = min(max(prev_close, day_low), day_high)
+    intraday_volume = float(row.amount) / price / 100.0 if row.amount > 0 else 0.0
+    intraday = pd.DataFrame(
+        [
+            {
+                "symbol": row.symbol,
+                "date": scan_day,
+                "open": intraday_open,
+                "high": day_high,
+                "low": day_low,
+                "close": price,
+                "volume": intraday_volume,
+                "amount": float(row.amount),
+                "turnover": float(row.turnover) if pd.notna(row.turnover) else 0.0,
+                "adj_factor": float(history.iloc[-1].get("adj_factor", 1.0)),
+            }
+        ]
+    )
+    return pd.concat([history, intraday], ignore_index=True), True
+
+
+def show_detail(
+    connection, row, *, scan_timestamp: str | None = None, current_mode: str = "手动"
+):
     st.subheader(f"{row.symbol} · {row['name']}")
     columns = st.columns(6)
     for column, label, value in zip(
@@ -52,18 +94,63 @@ def show_detail(connection, row):
         ],
     ):
         column.metric(label, value)
-    st.write(
-        f"位于 120 日价格区间底部 {row.position_120:.1%}；"
-        f"比 120 日高点低 {-row.drawdown_120:.1%}；"
-        f"距 60 日低点上涨 {row.distance_low_60:.1%}；量比 {row.volume_ratio:.2f}。"
-    )
+    if pd.notna(row.position_120):
+        st.write(
+            f"位于 120 日价格区间底部 {row.position_120:.1%}；"
+            f"比 120 日高点低 {-row.drawdown_120:.1%}；"
+            f"距 60 日低点上涨 {row.distance_low_60:.1%}；量比 {row.volume_ratio:.2f}。"
+        )
+
+    if scan_timestamp:
+        existing_note = ""
+        saved_signals = database.load_signals(connection)
+        if not saved_signals.empty:
+            matched = saved_signals.loc[
+                (saved_signals["symbol"] == row.symbol)
+                & (
+                    pd.to_datetime(saved_signals["timestamp"])
+                    == pd.Timestamp(scan_timestamp)
+                )
+            ]
+            if not matched.empty and pd.notna(matched.iloc[0]["note"]):
+                existing_note = str(matched.iloc[0]["note"])
+        note_col, btn_col = st.columns([4, 1])
+        note = note_col.text_input(
+            "复盘笔记（选填）",
+            value=existing_note,
+            placeholder="记录关注理由，例如：低位放量反包、突破MA20...",
+            key=f"signal_note_{scan_timestamp}_{row.symbol}",
+        )
+        btn_col.write("")
+        btn_col.write("")
+        if btn_col.button(
+            "加入关注",
+            disabled=current_mode == "自动",
+            use_container_width=True,
+            key="btn_save_signal",
+        ):
+            database.save_signal(
+                connection,
+                scan_timestamp,
+                row.symbol,
+                row["name"],
+                float(row.priority_score),
+                note,
+            )
+            st.success(f"已将 {row.symbol} · {row['name']} 保存到“关注复盘”。")
+
     history = database.load_daily(connection, row.symbol, tail_days=180)
     if history.empty:
         st.info("暂无历史日线。")
         return
+    base_120 = history.tail(120)
+    high_120 = float(base_120["high"].max())
+    low_120 = float(base_120["low"].min())
+    threshold_30 = low_120 + (high_120 - low_120) * config.BOTTOM_POSITION_MAX
+    history, has_intraday = _append_intraday_bar(history, row, scan_timestamp)
     for window in (20, 60):
         history[f"MA{window}"] = history.close.rolling(window).mean()
-    history = history.tail(120)
+    history = history.tail(121 if has_intraday else 120).reset_index(drop=True)
     figure = make_subplots(
         rows=2,
         cols=1,
@@ -91,8 +178,46 @@ def show_detail(connection, row):
             row=1,
             col=1,
         )
+    if high_120 > low_120 > 0:
+        figure.add_hline(
+            y=high_120,
+            line_dash="dash",
+            line_color="#94a3b8",
+            annotation_text=f"120日高 {high_120:.2f}",
+            annotation_position="top left",
+            row=1,
+            col=1,
+        )
+        figure.add_hline(
+            y=threshold_30,
+            line_dash="dot",
+            line_color="#f59e0b",
+            annotation_text=f"30%低位线 {threshold_30:.2f}",
+            annotation_position="top left",
+            row=1,
+            col=1,
+        )
+        figure.add_hline(
+            y=low_120,
+            line_dash="dash",
+            line_color="#22c55e",
+            annotation_text=f"120日低 {low_120:.2f}",
+            annotation_position="bottom left",
+            row=1,
+            col=1,
+        )
+    bar_colors = ["#64748b"] * len(history)
+    if has_intraday and bar_colors:
+        bar_colors[-1] = "#f59e0b"
     figure.add_trace(
-        go.Bar(x=history.date, y=history.volume, name="成交量（手）"), row=2, col=1
+        go.Bar(
+            x=history.date,
+            y=history.volume,
+            name="成交量（手）",
+            marker_color=bar_colors,
+        ),
+        row=2,
+        col=1,
     )
     figure.update_layout(
         height=650,
@@ -100,11 +225,16 @@ def show_detail(connection, row):
         margin={"l": 10, "r": 10, "t": 20, "b": 10},
     )
     st.plotly_chart(figure, width="stretch")
+    if has_intraday:
+        st.caption(
+            "注：最右侧橙色量柱对应当日盘中实时 K 线（开盘价按昨收近似、成交量按成交额/最新价估算）。"
+        )
 
 
 @st.fragment(run_every=config.SCAN_INTERVAL_SECONDS if mode == "自动" else None)
 def dashboard():
-    clicked = st.button("扫描一次", disabled=mode == "自动")
+    bar_scan, bar_history = st.columns([1, 3])
+    clicked = bar_scan.button("扫描一次", disabled=mode == "自动", key="btn_scan_once")
     due = mode == "自动" and time.monotonic() >= st.session_state.get("next_scan", 0)
     try:
         with database.connect() as connection:
@@ -113,6 +243,7 @@ def dashboard():
                 st.session_state.next_scan = (
                     time.monotonic() + config.SCAN_INTERVAL_SECONDS
                 )
+                st.session_state.scan_history_select = None
                 try:
                     now = datetime.now(config.TIMEZONE)
                     phase = scanner.market_phase(now)
@@ -126,10 +257,31 @@ def dashboard():
                 st.error(
                     f"本轮扫描失败：{st.session_state.scan_error}。保留上次成功结果。"
                 )
-            metadata, rows = database.load_latest_scan(connection)
+            timestamps = database.list_scan_timestamps(connection)
+            history_options = [None, *timestamps]
+            selected_ts = bar_history.selectbox(
+                "查看扫描批次",
+                history_options,
+                format_func=lambda value: (
+                    "最新扫描"
+                    if value is None
+                    else pd.Timestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+                ),
+                key="scan_history_select",
+                label_visibility="collapsed",
+            )
+            if selected_ts is None:
+                metadata, rows = database.load_latest_scan(connection)
+            else:
+                metadata, rows = database.load_scan_by_timestamp(
+                    connection, selected_ts
+                )
+                st.info(
+                    f"正在回看历史扫描批次：{pd.Timestamp(selected_ts).strftime('%Y-%m-%d %H:%M:%S')}（选回“最新扫描”可恢复实时视图）。"
+                )
             st.caption(
                 f"模式：{mode} · 状态：{st.session_state.get('phase', phase)} · "
-                f"上次成功扫描：{metadata.get('timestamp', '尚未扫描')}（上海时间）"
+                f"当前展示扫描：{metadata.get('timestamp', '尚未扫描')}（上海时间）"
             )
             if not database.load_state().get("pool_date"):
                 st.info("还没有低位股票池，可在左侧“数据维护”点击更新并建池。")
@@ -218,12 +370,142 @@ def dashboard():
                 format_func=lambda value: (
                     "选择股票或点击上方表格" if value is None else value
                 ),
+                key="detail_symbol_select",
             )
             if symbol is not None:
-                show_detail(connection, rows.loc[rows.symbol == symbol].iloc[0])
+                show_detail(
+                    connection,
+                    rows.loc[rows.symbol == symbol].iloc[0],
+                    scan_timestamp=metadata.get("timestamp"),
+                    current_mode=mode,
+                )
     except Exception as exc:
         logger.exception("页面读取失败")
         st.error(f"无法读取数据：{exc}。请关闭其他命令行或页面进程后重试。")
+
+
+def render_signals_tab(current_mode: str):
+    st.caption(
+        "记录人工关注的候选股票及复盘笔记，自动结合最新前复权收盘价追踪后续表现。"
+    )
+    try:
+        with database.connect() as connection:
+            signals = database.load_signals(connection)
+            if signals.empty:
+                st.info(
+                    "暂无关注记录。在“实时扫描”页点选个股后，可点击“加入关注”并写下复盘笔记。"
+                )
+                return
+            valid_returns = signals["return_since"].dropna()
+            stats = st.columns(4)
+            stats[0].metric("累计关注", len(signals))
+            stats[1].metric("已有后续行情", len(valid_returns))
+            stats[2].metric(
+                "平均后续涨跌幅",
+                f"{valid_returns.mean():.2%}" if not valid_returns.empty else "—",
+            )
+            stats[3].metric(
+                "上涨占比",
+                f"{(valid_returns > 0).mean():.1%}" if not valid_returns.empty else "—",
+            )
+            display = signals.copy()
+            display["timestamp"] = pd.to_datetime(display["timestamp"]).dt.strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            display["latest_date"] = display["latest_date"].map(
+                lambda value: (
+                    "—" if pd.isna(value) else pd.Timestamp(value).strftime("%Y-%m-%d")
+                )
+            )
+            display["return_since"] = display["return_since"].map(
+                lambda value: "—" if pd.isna(value) else f"{value:.2%}"
+            )
+            columns = [
+                "timestamp",
+                "symbol",
+                "name",
+                "priority_score",
+                "signal_price",
+                "latest_date",
+                "latest_close",
+                "return_since",
+                "note",
+            ]
+            labels = [
+                "关注时间",
+                "代码",
+                "名称",
+                "当时评分",
+                "关注价",
+                "最新日线",
+                "最新收盘价",
+                "关注以来涨跌幅",
+                "复盘笔记",
+            ]
+            st.dataframe(
+                display[columns],
+                hide_index=True,
+                column_config=dict(zip(columns, labels)),
+                width="stretch",
+            )
+            st.divider()
+            options = list(range(len(signals)))
+            idx = st.selectbox(
+                "管理关注记录",
+                options,
+                format_func=lambda i: (
+                    f"{pd.Timestamp(signals.iloc[i]['timestamp']).strftime('%Y-%m-%d %H:%M:%S')} · "
+                    f"{signals.iloc[i]['symbol']} {signals.iloc[i]['name']}"
+                ),
+                key="manage_signal_select",
+            )
+            target = signals.iloc[idx]
+            edit_col, save_col, del_col = st.columns([4, 1, 1])
+            new_note = edit_col.text_input(
+                "更新复盘笔记",
+                value="" if pd.isna(target["note"]) else str(target["note"]),
+                key=f"edit_signal_note_{target['timestamp']}_{target['symbol']}",
+            )
+            save_col.write("")
+            save_col.write("")
+            if save_col.button(
+                "更新笔记",
+                disabled=current_mode == "自动",
+                use_container_width=True,
+                key="btn_update_signal_note",
+            ):
+                database.save_signal(
+                    connection,
+                    target["timestamp"],
+                    target["symbol"],
+                    target["name"],
+                    float(target["priority_score"]),
+                    new_note,
+                )
+                st.session_state.maintenance_notice = (
+                    "success",
+                    f"已更新 {target['symbol']} · {target['name']} 的复盘笔记。",
+                )
+                st.rerun()
+            del_col.write("")
+            del_col.write("")
+            if del_col.button(
+                "删除记录",
+                disabled=current_mode == "自动",
+                use_container_width=True,
+                key="btn_delete_signal",
+            ):
+                database.delete_signal(
+                    connection, target["timestamp"], target["symbol"]
+                )
+                st.session_state.maintenance_notice = (
+                    "success",
+                    f"已删除 {target['symbol']} · {target['name']} 的关注记录。",
+                )
+                st.rerun()
+    except Exception as exc:
+        logger.exception("读取关注记录失败")
+        st.error(f"无法读取关注记录：{exc}")
 
 
 def _load_saved_backtest():
@@ -439,9 +721,11 @@ def render_maintenance_sidebar(current_mode: str):
 
 
 show_maintenance_notice()
-tab_scan, tab_backtest = st.tabs(["实时扫描", "历史回测"])
+tab_scan, tab_signals, tab_backtest = st.tabs(["实时扫描", "关注复盘", "历史回测"])
 with tab_scan:
     dashboard()
+with tab_signals:
+    render_signals_tab(mode)
 with tab_backtest:
     render_backtest_tab(mode)
 render_maintenance_sidebar(mode)

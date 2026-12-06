@@ -148,7 +148,7 @@ def test_page_scan_detail_and_mode_switch(tmp_path, monkeypatch):
     app.button[0].click().run()
     assert len(calls) == 1
     assert not app.error and not app.exception
-    app.selectbox[0].select("600000").run()
+    app.selectbox(key="detail_symbol_select").select("600000").run()
     assert len(app.get("plotly_chart")) == 1
     assert len(calls) == 1
     app.sidebar.radio[0].set_value("自动").run()
@@ -209,3 +209,82 @@ def test_page_maintenance_buttons_and_backtest_tab(tmp_path, monkeypatch):
     assert app.button(key="btn_update_and_pool").disabled
     assert app.button(key="btn_init_history").disabled
     assert app.button(key="btn_run_backtest").disabled
+
+
+def test_history_scan_selector_and_signals_review_with_ex_rights(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
+    daily = history(180)
+    day = daily.date.iloc[-1].date()
+    ts1 = datetime.combine(day + timedelta(days=1), datetime.min.time()).replace(
+        hour=10
+    )
+    ts2 = ts1 + timedelta(minutes=30)
+    with database.connect() as connection:
+        database.save_daily(connection, daily)
+        database.save_stocks(
+            connection, [{"symbol": "600000", "name": "测试股票", "market": "沪市主板"}]
+        )
+        pool = scanner.build_pool(connection, day)
+        row1 = pool.assign(
+            price=11.0,
+            change_pct=0.0,
+            volume_ratio=2.0,
+            amount=1e8,
+            turnover=2.0,
+            day_high=12.0,
+            day_low=10.0,
+            clv=0.5,
+            priority_score=60.0,
+        )
+        row2 = row1.assign(price=11.5, priority_score=72.0)
+        database.save_scan(connection, row1, ts1, day, 1)
+        database.save_scan(connection, row2, ts2, day, 1)
+        assert database.list_scan_timestamps(connection) == [ts2, ts1]
+        hist_meta, hist_rows = database.load_scan_by_timestamp(connection, ts1)
+        assert hist_meta["candidate_count"] == 1
+        assert hist_rows.iloc[0].price == pytest.approx(11.0)
+
+    app = AppTest.from_file(str(config.ROOT / "app.py")).run(timeout=15)
+    assert not app.exception
+    # 切换到历史扫描 ts1，点选个股查看（含当日盘中实时K线）并加入关注
+    app.selectbox(key="scan_history_select").select(ts1).run(timeout=15)
+    app.selectbox(key="detail_symbol_select").select("600000").run(timeout=15)
+    assert len(app.get("plotly_chart")) == 1
+    app.text_input(key=f"signal_note_{ts1.isoformat()}_600000").set_value(
+        "首日放量突破"
+    ).run(timeout=15)
+    app.button(key="btn_save_signal").click().run(timeout=15)
+    assert not app.error and not app.exception
+
+    # 模拟后续发生 10 送 10 除权（收盘 6.6，adj_factor=2.0，相当于除权前 13.2，相对关注价 11.0 上涨 20%）
+    next_day = ts1.date() + timedelta(days=1)
+    with database.connect() as connection:
+        database.save_daily(
+            connection,
+            pd.DataFrame(
+                {
+                    "symbol": ["600000"],
+                    "date": [next_day],
+                    "open": [6.0],
+                    "high": [6.8],
+                    "low": [5.9],
+                    "close": [6.6],
+                    "volume": [200.0],
+                    "amount": [132000.0],
+                    "turnover": [3.0],
+                    "adj_factor": [2.0],
+                }
+            ),
+        )
+        saved = database.load_signals(connection)
+        assert len(saved) == 1
+        assert saved.iloc[0]["note"] == "首日放量突破"
+        assert saved.iloc[0]["return_since"] == pytest.approx(0.20)
+
+    # 在“关注复盘”标签页更新笔记并删除记录
+    app = AppTest.from_file(str(config.ROOT / "app.py")).run(timeout=15)
+    app.button(key="btn_delete_signal").click().run(timeout=15)
+    with database.connect() as connection:
+        assert database.load_signals(connection).empty

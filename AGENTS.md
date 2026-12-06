@@ -47,7 +47,7 @@ uv run ruff format --check .
 | 路径 | 职责说明 |
 | :--- | :--- |
 | `main.py` | CLI 入口，解析 `init` / `update` / `pool` / `scan` / `backtest` 子命令与参数校验 |
-| `app.py` | Streamlit 实时看板：手动/自动扫描、四维显示过滤（不改库）、个股 120 日 K 线/MA20/MA60/成交量详情、侧边栏数据维护（一键更新并建池/更新日线/生成股票池/初始化补齐，带进度条）及历史回测标签页 |
+| `app.py` | Streamlit 实时看板：手动/自动扫描、历史扫描批次切换、四维显示过滤（不改库）、个股 120 日 K 线/MA20/MA60/当日实时 K 线与 120 日参考线、关注笔记（`signals`）与“关注复盘”标签页、侧边栏数据维护（带进度条）及历史回测标签页 |
 | `src/config.py` | 策略阈值、扫描间隔、并发线程数、超时重试、回测窗口及上海时区等全部常量 |
 | `src/data_source.py` | 股票范围过滤、历史日线拉取与清洗、全市场快照增量更新、新浪 100 只/批实时行情拉取及盘中量比/换手率估算 |
 | `src/database.py` | DuckDB 建表与读写接口，以及同目录状态文件 `data/market.json` 的原子读写 |
@@ -93,7 +93,7 @@ uv run ruff format --check .
   - `daily_prices (symbol, date, open, high, low, close, volume, amount, turnover, adj_factor)`，主键 `(symbol, date)`；`adj_factor` 默认 `1.0`（老库打开时自动 `ALTER TABLE` 迁移），`load_daily(..., end_date=..., tail_days=..., adjusted=True)` 支持按截止日与最近窗口截断并动态计算前复权价格。
   - `stock_pool (date, symbol, name, close, position_120, drawdown_120, distance_low_60, bottom_score)`，主键 `(date, symbol)`
   - `scan_results (timestamp, symbol, name, price, change_pct, amount, volume_ratio, turnover, day_high, day_low, clv, bottom_score, priority_score)`，主键 `(timestamp, symbol)`
-  - `signals (timestamp, symbol, name, priority_score, note)`：预留人工关注记录表，当前未在 UI 暴露写入入口。
+  - `signals (timestamp, symbol, name, priority_score, note)`：人工关注与复盘笔记表，已在 `app.py` 个股详情与“关注复盘”标签页提供增删改查及后续复权涨跌幅追踪。
 - **状态旁路文件 `data/market.json`**：通过写临时文件再 `replace` 原子更新，仅保存轻量元信息 `history_source`、`update`、`pool_date`、`scan`（不再存放 5000+ 股票大列表）。
 - **单进程访问限制**：DuckDB 不允许并发写入/冲突锁定，`app.py`、命令行 `scan`、`update`、`pool`、`backtest` **不要同时运行**。
 - **数据源与单位口径**：
@@ -108,5 +108,4 @@ uv run ruff format --check .
 - **变更记录约定**：
   - 涉及技术选型、架构调整、策略规则、核心逻辑或重要 Bug 优化的代码改动，完成后应同步将要点追加记录到 `docs/memory.md`。
 - **已知小瑕疵（如顺手清理可留意）**：
-  - `src/data_source.py` 中 `get_stock_list("eastmoney")` 的异常提示仍残余旧文案“盘中扫描仍依赖东方财富”（实际盘中扫描已全面迁移至新浪）。
   - `README.md` 顶部链接的 `docs/plan-v1.md` 所在 `docs/` 目录已加入 `.gitignore`。

@@ -372,3 +372,132 @@ def load_latest_scan(connection) -> tuple[dict, pd.DataFrame]:
         [metadata.get("pool_date"), metadata.get("timestamp")],
     ).df()
     return metadata, rows
+
+
+def list_scan_timestamps(connection, limit: int = 100) -> list[datetime]:
+    rows = connection.execute(
+        """SELECT DISTINCT timestamp
+           FROM scan_results
+           ORDER BY timestamp DESC
+           LIMIT ?""",
+        [limit],
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def load_scan_by_timestamp(
+    connection, timestamp: datetime | str
+) -> tuple[dict, pd.DataFrame]:
+    ts = pd.Timestamp(timestamp).to_pydatetime()
+    pool_row = connection.execute(
+        "SELECT max(date) FROM stock_pool WHERE date < ?",
+        [ts.date()],
+    ).fetchone()
+    pool_date = pool_row[0] if pool_row and pool_row[0] is not None else None
+    pool_size = (
+        connection.execute(
+            "SELECT count(*) FROM stock_pool WHERE date = ?", [pool_date]
+        ).fetchone()[0]
+        if pool_date is not None
+        else 0
+    )
+    rows = connection.execute(
+        """SELECT r.*, p.position_120, p.drawdown_120, p.distance_low_60
+           FROM scan_results r LEFT JOIN stock_pool p
+             ON r.symbol = p.symbol AND p.date = ?
+           WHERE r.timestamp = ? ORDER BY r.priority_score DESC""",
+        [pool_date, ts],
+    ).df()
+    metadata = {
+        "timestamp": ts.isoformat(),
+        "pool_date": pool_date.isoformat() if pool_date is not None else None,
+        "pool_size": int(pool_size),
+        "candidate_count": len(rows),
+    }
+    return metadata, rows
+
+
+def save_signal(
+    connection,
+    timestamp: datetime | str,
+    symbol: str,
+    name: str,
+    priority_score: float,
+    note: str = "",
+):
+    ts = pd.Timestamp(timestamp).to_pydatetime()
+    with connection.cursor() as cursor:
+        cursor.begin()
+        cursor.execute(
+            "DELETE FROM signals WHERE timestamp = ? AND symbol = ?",
+            [ts, symbol],
+        )
+        cursor.execute(
+            """INSERT INTO signals (timestamp, symbol, name, priority_score, note)
+               VALUES (?, ?, ?, ?, ?)""",
+            [ts, symbol, name, float(priority_score), note.strip()],
+        )
+        cursor.commit()
+
+
+def delete_signal(connection, timestamp: datetime | str, symbol: str):
+    ts = pd.Timestamp(timestamp).to_pydatetime()
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "DELETE FROM signals WHERE timestamp = ? AND symbol = ?",
+            [ts, symbol],
+        )
+
+
+def load_signals(connection) -> pd.DataFrame:
+    return connection.execute(
+        """WITH latest_daily AS (
+               SELECT symbol,
+                      max(date) AS latest_date,
+                      arg_max(close, date) AS latest_close,
+                      arg_max(
+                          CASE WHEN adj_factor > 0 THEN adj_factor ELSE 1.0 END,
+                          date
+                      ) AS latest_factor
+               FROM daily_prices
+               GROUP BY symbol
+           ),
+           signal_factors AS (
+               SELECT s.timestamp,
+                      s.symbol,
+                      arg_max(
+                          CASE WHEN d.adj_factor > 0 THEN d.adj_factor ELSE 1.0 END,
+                          d.date
+                      ) AS signal_factor
+               FROM signals s
+               JOIN daily_prices d
+                 ON d.symbol = s.symbol AND d.date <= CAST(s.timestamp AS DATE)
+               GROUP BY s.timestamp, s.symbol
+           )
+           SELECT s.timestamp,
+                  s.symbol,
+                  s.name,
+                  s.priority_score,
+                  s.note,
+                  r.price AS signal_price,
+                  l.latest_date,
+                  l.latest_close,
+                  CASE
+                      WHEN r.price > 0 AND l.latest_close > 0
+                      THEN l.latest_close / (
+                          r.price * (
+                              COALESCE(f.signal_factor, l.latest_factor, 1.0)
+                              / COALESCE(l.latest_factor, 1.0)
+                          )
+                      ) - 1
+                      ELSE NULL
+                  END AS return_since
+           FROM signals s
+           LEFT JOIN scan_results r
+             ON s.timestamp = r.timestamp AND s.symbol = r.symbol
+           LEFT JOIN latest_daily l
+             ON s.symbol = l.symbol
+           LEFT JOIN signal_factors f
+             ON s.timestamp = f.timestamp AND s.symbol = f.symbol
+           ORDER BY s.timestamp DESC, s.priority_score DESC"""
+    ).df()

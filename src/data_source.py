@@ -238,7 +238,7 @@ def get_stock_list(source: str = "sina") -> pd.DataFrame:
         except Exception as exc:
             raise RuntimeError(
                 "东方财富股票名单获取失败，尚未开始下载日线。"
-                "可尝试 init --source sina 使用新浪初始化；盘中扫描仍依赖东方财富。"
+                "可尝试 init --source sina 使用新浪初始化。"
             ) from exc
     else:
         raise ValueError(f"未知历史数据源：{source}")
