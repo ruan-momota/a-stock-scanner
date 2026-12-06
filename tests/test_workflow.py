@@ -160,8 +160,16 @@ def test_page_maintenance_buttons_and_backtest_tab(tmp_path, monkeypatch):
     monkeypatch.setattr(scanner, "last_completed_day", lambda _: day)
     updates = []
 
-    def fake_update(connection, end, *, initialize=False, source=None, progress=None):
-        updates.append((end, initialize))
+    def fake_update(
+        connection,
+        end,
+        *,
+        initialize=False,
+        source=None,
+        replace_source=False,
+        progress=None,
+    ):
+        updates.append((end, initialize, source, replace_source))
         if progress is not None:
             progress(1, 1, "完成")
         result = {
@@ -171,7 +179,7 @@ def test_page_maintenance_buttons_and_backtest_tab(tmp_path, monkeypatch):
             "failed": {},
             "skipped": 0,
         }
-        database.save_state(update=result)
+        database.save_state(update=result, history_source=source or "sina")
         return result
 
     monkeypatch.setattr(data_source, "update_history", fake_update)
@@ -180,12 +188,18 @@ def test_page_maintenance_buttons_and_backtest_tab(tmp_path, monkeypatch):
         database.save_stocks(
             connection, [{"symbol": "600000", "name": "测试股票", "market": "沪市主板"}]
         )
+        database.save_state(history_source="sina")
 
     app = AppTest.from_file(str(config.ROOT / "app.py")).run(timeout=15)
     assert not app.exception
     app.button(key="btn_update_and_pool").click().run(timeout=15)
-    assert updates == [(day, False)]
+    assert updates == [(day, False, None, False)]
     assert database.load_state().get("pool_date") == day.isoformat()
+    assert not app.error and not app.exception
+
+    app.selectbox(key="init_history_source").select("tencent").run(timeout=15)
+    app.button(key="btn_init_history").click().run(timeout=15)
+    assert updates[-1] == (day, True, "tencent", True)
     assert not app.error and not app.exception
 
     app.button(key="btn_run_backtest").click().run(timeout=15)
@@ -289,3 +303,57 @@ def test_page_loads_legacy_gbk_backtest_cache(tmp_path, monkeypatch):
     app = AppTest.from_file(str(config.ROOT / "app.py")).run(timeout=15)
     assert not app.exception
     assert not app.error
+
+
+def test_non_trading_scan_notice_nan_position_fallback_and_pool_tab(
+    tmp_path, monkeypatch
+):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
+    daily = history(180)
+    day = daily.date.iloc[-1].date()
+    old_ts = datetime.combine(day - timedelta(days=5), datetime.min.time()).replace(
+        hour=10
+    )
+    with database.connect() as connection:
+        database.save_daily(connection, daily)
+        database.save_stocks(
+            connection, [{"symbol": "600000", "name": "测试股票", "market": "沪市主板"}]
+        )
+        scanner.build_pool(connection, day)
+        # 模拟旧扫描关联的旧日期 stock_pool 已被清空（position_120 为 NaN）
+        old_candidate = pd.DataFrame(
+            [
+                {
+                    "symbol": "600000",
+                    "name": "测试股票",
+                    "price": 11.0,
+                    "change_pct": 1.0,
+                    "amount": 1e8,
+                    "volume_ratio": 2.0,
+                    "turnover": 2.0,
+                    "day_high": 12.0,
+                    "day_low": 10.0,
+                    "clv": 0.5,
+                    "bottom_score": 0.8,
+                    "priority_score": 70.0,
+                }
+            ]
+        )
+        database.save_scan(
+            connection, old_candidate, old_ts, day - timedelta(days=6), 999
+        )
+
+    monkeypatch.setattr(scanner, "market_phase", lambda _: "非交易日")
+    app = AppTest.from_file(str(config.ROOT / "app.py")).run(timeout=15)
+    assert not app.exception
+    # 旧扫描即使 position_120 为 NaN 仍可正常展示，且最新低位池显示当前实际数量 1
+    assert app.metric[0].value == "1"
+    assert app.metric[2].value == "1"
+    app.button[0].click().run(timeout=15)
+    assert any("当前处于【非交易日】" in item.value for item in app.info)
+    # 低位股票池标签页可直接预览池内股票并查看 K 线
+    app.selectbox(key="pool_detail_symbol_select").select("600000").run(timeout=15)
+    assert len(app.get("plotly_chart")) == 1
+    assert not app.error and not app.exception

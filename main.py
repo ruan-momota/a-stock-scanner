@@ -12,11 +12,16 @@ logger = logging.getLogger(__name__)
 def main(argv=None):
     parser = argparse.ArgumentParser(description="A 股低位放量扫描工具")
     commands = parser.add_subparsers(dest="command", required=True)
-    init = commands.add_parser("init", help="使用新浪下载最近250个交易日日线")
+    init = commands.add_parser("init", help="下载最近250个交易日前复权日线")
     init.add_argument(
         "--source",
-        choices=["sina", "eastmoney"],
-        help="初始化历史数据源；新数据库默认 sina，已有数据库沿用原来源",
+        choices=list(data_source.HISTORY_SOURCES),
+        help="初始化历史数据源（tencent / sina / eastmoney）；已有数据库默认沿用原来源",
+    )
+    init.add_argument(
+        "--replace-source",
+        action="store_true",
+        help="允许切换历史数据源并清空旧日线重拉，避免混合前复权口径",
     )
     commands.add_parser("update", help="使用新浪全市场快照追加最新日线")
     commands.add_parser("pool", help="生成最近收盘日低位股票池")
@@ -43,6 +48,7 @@ def main(argv=None):
                     day,
                     initialize=args.command == "init",
                     source=args.source if args.command == "init" else None,
+                    replace_source=bool(args.command == "init" and args.replace_source),
                 )
                 return 1 if result["failed"] else 0
             if args.command == "pool":

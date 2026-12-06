@@ -478,6 +478,143 @@ def test_legacy_json_stocks_migrates_to_duckdb_and_shrinks_state(tmp_path, monke
         assert database.stock_count(connection) == 1
 
 
+@pytest.mark.parametrize(
+    "symbol,code,raw_vol,expected_vol",
+    [
+        ("600000", "sh600000", "785263.00", 785263.0),
+        ("000001", "sz000001", "2444036.00", 2444036.0),
+        ("300001", "sz300001", "120000.00", 120000.0),
+        ("688001", "sh688001", "9807780.00", 98077.8),
+    ],
+)
+def test_tencent_daily_parses_units_and_filters_date_range(
+    monkeypatch, symbol, code, raw_vol, expected_vol
+):
+    payload = {
+        "code": 0,
+        "data": {
+            code: {
+                "qfqday": [
+                    [
+                        "2026-09-09",
+                        "10.0",
+                        "10.5",
+                        "11.0",
+                        "9.8",
+                        raw_vol,
+                        {},
+                        "1.25",
+                        "8433.21",
+                        "",
+                    ],
+                    [
+                        "2026-09-10",
+                        "10.8",
+                        "10.75",
+                        "10.86",
+                        "10.64",
+                        raw_vol,
+                        {},
+                        "2.08",
+                        "30243.97",
+                        "",
+                    ],
+                ]
+            }
+        },
+    }
+
+    class FakeResponse:
+        @staticmethod
+        def raise_for_status():
+            return None
+
+        @staticmethod
+        def json():
+            return payload
+
+    class FakeSession:
+        @staticmethod
+        def get(url, **_):
+            assert url == data_source.TENCENT_KLINE_URL
+            return FakeResponse()
+
+    monkeypatch.setattr(data_source, "_history_session", lambda: FakeSession())
+    rows = data_source.get_daily_history(
+        symbol, date(2026, 9, 10), date(2026, 9, 11), "tencent"
+    )
+    assert len(rows) == 1
+    row = rows.iloc[0]
+    assert row.symbol == symbol
+    assert row.date.date() == date(2026, 9, 10)
+    assert row.volume == pytest.approx(expected_vol)
+    assert row.amount == pytest.approx(302_439_700.0)
+    assert row.turnover == pytest.approx(2.08)
+
+
+def test_replace_source_switches_cleanly_without_mixing(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "market.duckdb")
+    day1 = date(2026, 9, 10)
+    day2 = date(2026, 9, 11)
+    monkeypatch.setattr(data_source, "get_trading_days", lambda: (day1, day2))
+    stocks = pd.DataFrame(
+        [{"symbol": "600000", "name": "浦发银行", "market": "沪市主板"}]
+    )
+    monkeypatch.setattr(data_source, "get_stock_list", lambda source: stocks)
+    monkeypatch.setattr(
+        data_source,
+        "get_daily_history",
+        lambda symbol, start, end, source: pd.DataFrame(
+            {
+                "symbol": [symbol],
+                "date": [pd.Timestamp(day2)],
+                "open": [20.0],
+                "high": [21.0],
+                "low": [19.5],
+                "close": [20.5],
+                "volume": [200.0],
+                "amount": [410000.0],
+                "turnover": [1.5],
+            }
+        ),
+    )
+    with database.connect() as connection:
+        database.save_daily(
+            connection,
+            pd.DataFrame(
+                {
+                    "symbol": ["600000"],
+                    "date": [day1],
+                    "open": [10.0],
+                    "high": [11.0],
+                    "low": [9.5],
+                    "close": [10.5],
+                    "volume": [100.0],
+                    "amount": [105000.0],
+                    "turnover": [1.0],
+                }
+            ),
+        )
+        database.save_state(history_source="sina")
+        with pytest.raises(ValueError, match="混合前复权"):
+            data_source.update_history(
+                connection, day2, initialize=True, source="tencent"
+            )
+        result = data_source.update_history(
+            connection,
+            day2,
+            initialize=True,
+            source="tencent",
+            replace_source=True,
+        )
+        rows = database.load_daily(connection, "600000")
+
+    assert result["saved"] == 1
+    assert database.load_state()["history_source"] == "tencent"
+    assert rows.date.dt.date.tolist() == [day2]
+    assert rows.iloc[0].close == pytest.approx(20.5)
+
+
 def test_eastmoney_list_failure_explains_initialization_stage(monkeypatch):
     def unavailable():
         raise ConnectionError("remote closed")

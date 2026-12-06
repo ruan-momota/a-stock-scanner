@@ -96,8 +96,8 @@ uv run ruff format --check .
 - **状态旁路文件 `data/market.json`**：通过写临时文件再 `replace` 原子更新，仅保存轻量元信息 `history_source`、`update`、`pool_date`、`scan`（不再存放 5000+ 股票大列表）。
 - **单进程访问限制**：DuckDB 不允许并发写入/冲突锁定，`app.py`、命令行 `scan`、`update`、`pool`、`backtest` **不要同时运行**。
 - **数据源与单位口径**：
-  - 默认且推荐使用 `sina`；一旦库中已有日线，`update_history` 禁止切换 `sina`/`eastmoney`，避免混合前复权口径。
-  - 成交量统一存为**手**（新浪日线/快照/实时接口原始单位为股，均需 `/ 100`）；换手率统一存为**百分比数值**（新浪日线原始为小数，需 `* 100`；新浪全市场快照 `Market_Center.getHQNodeData` 的 `turnoverratio` 本身已是百分比数值，直接入库）。
+  - 历史初始化/补齐支持 `tencent`（推荐，直连腾讯前复权 JSON，10 线程 + 每 50 只批量落盘，全市场约 1-2 分钟）、`sina`、`eastmoney`，均可在网页侧边栏“历史日线接口”下拉框选择；默认禁止混用不同前复权口径，显式传入 `replace_source=True`（网页切换源自动触发，CLI 通过 `--replace-source`）时会清空旧 `daily_prices`/`stock_pool` 并重拉（保留 `scan_results` 与 `signals`）。
+  - 成交量统一存为**手**（新浪日线/快照/实时接口原始单位为股，均需 `/ 100`；腾讯日线沪深主板/创业板本身为手、仅科创板 `688xxx` 为股需 `/ 100`，成交额为万元需 `* 10000`）；换手率统一存为**百分比数值**（新浪日线原始为小数，需 `* 100`；腾讯日线及新浪全市场快照 `turnoverratio` 本身已是百分比数值，直接入库）。
   - **除权除息与断更保护**：每日 `update` 校验不存在缺失的中间交易日，并对比快照官方昨收 `settlement` 与库中上日收盘价 `prev_close`；若差值 `>= 0.005`，自动更新累计复权因子 `adj_factor = prev_adj_factor * (prev_close / settlement)`，不修改历史行。重跑 `init` 写入新前复权区间时，通过 `save_daily(..., stitch_qfq=True)` 自动衔接更早历史行的 `adj_factor`。`load_quote_baselines` 取最近 120 条有效 `turnover > 0` 记录，避免历史缺失值导致估算失效。
 - **时区与非交易时段行为**：
   - 统一使用 `ZoneInfo("Asia/Shanghai")` 与新浪交易日历 `ak.tool_trade_date_hist_sina`（带 `lru_cache`）。

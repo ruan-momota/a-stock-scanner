@@ -17,7 +17,12 @@ uv run streamlit run app.py
 
 ## 数据来源
 
-初始化使用新浪前复权日线；每日更新直接请求新浪全市场快照（`Market_Center.getHQNodeData`），成交量从股转换为手，同时直接入库当日换手率（`turnoverratio`）并利用官方昨收（`settlement`）与本地上日收盘价自动检测除权除息、维护累计复权因子 `adj_factor`（查询时按最新因子动态前复权，不覆写历史行）。若距离上次更新缺失中间交易日，`update` 会提示先运行 `init` 补齐。盘中扫描也使用新浪，但只按批次请求本地低位股票池，不重复下载全市场行情。项目不自动切换数据源。字段单位依据 [AKShare 股票数据文档](https://akshare.akfamily.xyz/data/stock/stock.html)。
+历史日线初始化/补齐支持在网页侧边栏自由选择数据源：
+- **腾讯前复权（`tencent`，推荐）**：直连 `proxy.finance.qq.com` 单次 JSON 返回近 250 日前复权 OHLC/成交量/成交额/换手率，10 线程并发 + 每 50 只批量落盘，全市场约 1～2 分钟完成；
+- **新浪前复权（`sina`）**：`ak.stock_zh_a_daily`，3 线程 + 间隔限速，全市场约 30 分钟；
+- **东方财富前复权（`eastmoney`）**：`ak.stock_zh_a_hist`，约 2～3 分钟（部分网络可能限流）。
+
+切换历史数据源时会自动清空旧日线并按新接口重拉，避免混合不同前复权口径（历史扫描与关注复盘记录保留）。每日更新直接请求新浪全市场快照（`Market_Center.getHQNodeData`），成交量从股转换为手，同时直接入库当日换手率（`turnoverratio`）并利用官方昨收（`settlement`）与本地上日收盘价自动检测除权除息、维护累计复权因子 `adj_factor`（查询时按最新因子动态前复权，不覆写历史行）。若距离上次更新缺失中间交易日，`update` 会提示先运行初始化/补齐。盘中扫描也使用新浪，只按批次请求本地低位股票池，不重复下载全市场行情。字段单位依据 [AKShare 股票数据文档](https://akshare.akfamily.xyz/data/stock/stock.html)。
 
 ## 每日使用
 

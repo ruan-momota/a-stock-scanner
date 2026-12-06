@@ -61,6 +61,12 @@ SINA_SNAPSHOT_HEADERS = {
     "Referer": "https://vip.stock.finance.sina.com.cn/",
     "User-Agent": "Mozilla/5.0",
 }
+TENCENT_KLINE_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+TENCENT_KLINE_HEADERS = {
+    "Referer": "https://gu.qq.com/",
+    "User-Agent": "Mozilla/5.0",
+}
+HISTORY_SOURCES = ("tencent", "sina", "eastmoney")
 EX_RIGHTS_PRICE_TOLERANCE = 0.005
 _THREAD_LOCAL = threading.local()
 
@@ -71,6 +77,15 @@ def _quote_session() -> requests.Session:
         session = requests.Session()
         session.headers.update(SINA_QUOTE_HEADERS)
         _THREAD_LOCAL.quote_session = session
+    return session
+
+
+def _history_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "history_session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update(TENCENT_KLINE_HEADERS)
+        _THREAD_LOCAL.history_session = session
     return session
 
 
@@ -209,7 +224,7 @@ def eligible_stocks(quotes: pd.DataFrame) -> pd.DataFrame:
 
 
 def get_stock_list(source: str = "sina") -> pd.DataFrame:
-    if source == "sina":
+    if source in ("sina", "tencent"):
         frames = []
         for function, board, code_column, name_column in (
             (ak.stock_info_sh_name_code, "主板A股", "证券代码", "证券简称"),
@@ -238,7 +253,7 @@ def get_stock_list(source: str = "sina") -> pd.DataFrame:
         except Exception as exc:
             raise RuntimeError(
                 "东方财富股票名单获取失败，尚未开始下载日线。"
-                "可尝试 init --source sina 使用新浪初始化。"
+                "可尝试切换为 tencent 或 sina 初始化。"
             ) from exc
     else:
         raise ValueError(f"未知历史数据源：{source}")
@@ -247,9 +262,62 @@ def get_stock_list(source: str = "sina") -> pd.DataFrame:
     )
 
 
+def _get_tencent_daily_history(symbol: str, start: date, end: date) -> pd.DataFrame:
+    code = ("sh" if symbol.startswith("6") else "sz") + symbol
+    count = max(config.HISTORY_DAYS + 60, 320)
+
+    def download():
+        response = _history_session().get(
+            TENCENT_KLINE_URL,
+            params={
+                "param": f"{code},day,{start.isoformat()},{end.isoformat()},{count},qfq"
+            },
+            headers=TENCENT_KLINE_HEADERS,
+            timeout=config.REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    payload = request(download)
+    stock_data = (payload.get("data") or {}).get(code) or {}
+    raw_rows = stock_data.get("qfqday") or stock_data.get("day") or []
+    if not raw_rows:
+        return pd.DataFrame(columns=DAILY_COLUMNS.values())
+    records = [
+        {
+            "symbol": symbol,
+            "date": item[0],
+            "open": item[1],
+            "close": item[2],
+            "high": item[3],
+            "low": item[4],
+            "volume": item[5],
+            "turnover": item[7],
+            "amount": item[8],
+        }
+        for item in raw_rows
+        if len(item) >= 9
+    ]
+    if not records:
+        return pd.DataFrame(columns=DAILY_COLUMNS.values())
+    raw = pd.DataFrame(records)
+    volume = pd.to_numeric(raw["volume"], errors="coerce")
+    if symbol.startswith("688"):
+        volume = volume / 100
+    raw["volume"] = volume
+    raw["amount"] = pd.to_numeric(raw["amount"], errors="coerce") * 10000
+    raw["turnover"] = pd.to_numeric(raw["turnover"], errors="coerce")
+    daily = clean_daily(raw)
+    return daily.loc[
+        (daily["date"] >= pd.Timestamp(start)) & (daily["date"] <= pd.Timestamp(end))
+    ]
+
+
 def get_daily_history(
     symbol: str, start: date, end: date, source: str = "sina"
 ) -> pd.DataFrame:
+    if source == "tencent":
+        return _get_tencent_daily_history(symbol, start, end)
     dates = {"start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")}
     if source == "sina":
         raw = request(
@@ -409,6 +477,7 @@ def update_history(
     *,
     initialize: bool = False,
     source: str | None = None,
+    replace_source: bool = False,
     progress=None,
 ) -> dict:
     """初始化历史数据，或用新浪全市场快照追加一个交易日。"""
@@ -417,14 +486,15 @@ def update_history(
     state = database.load_state()
     previous_source = state.get("history_source", "sina")
     source = source or previous_source
-    if source not in ("eastmoney", "sina"):
+    if source not in HISTORY_SOURCES:
         raise ValueError(f"未知历史数据源：{source}")
     has_prices = connection.execute(
         "SELECT EXISTS(SELECT 1 FROM daily_prices)"
     ).fetchone()[0]
-    if source != previous_source and has_prices:
+    switching_source = source != previous_source and has_prices
+    if switching_source and not (initialize and replace_source):
         raise ValueError(
-            "数据库已有其他来源的日线，请使用独立数据目录，避免混合前复权口径。"
+            "数据库已有其他来源的日线，请使用独立数据目录或启用切换数据源重刷，避免混合前复权口径。"
         )
 
     if not initialize:
@@ -515,6 +585,16 @@ def update_history(
     stocks = get_stock_list(source)
     days = trading_days_through(end)
     start = days[max(0, len(days) - config.HISTORY_DAYS)]
+    if switching_source:
+        logger.info(
+            "切换历史数据源：%s -> %s，清空旧日线并重新拉取", previous_source, source
+        )
+        with connection.cursor() as cursor:
+            cursor.begin()
+            cursor.execute("DELETE FROM daily_prices")
+            cursor.execute("DELETE FROM stock_pool")
+            cursor.commit()
+        database.save_state(pool_date=None)
     ranges = connection.execute(
         "SELECT symbol, max(date) FROM daily_prices GROUP BY symbol"
     ).fetchall()
@@ -536,6 +616,15 @@ def update_history(
     failures = {}
     saved = 0
     completed = 0
+    pending_frames = []
+
+    def flush_frames():
+        if not pending_frames:
+            return
+        database.save_daily(
+            connection, pd.concat(pending_frames, ignore_index=True), stitch_qfq=True
+        )
+        pending_frames.clear()
 
     def download(symbol):
         try:
@@ -548,7 +637,9 @@ def update_history(
             raise ValueError("未返回有效日线")
         return history
 
-    if source == "sina":
+    if source == "tencent":
+        workers = config.TENCENT_DOWNLOAD_WORKERS
+    elif source == "sina":
         workers = config.SINA_DOWNLOAD_WORKERS
     else:
         workers = config.DOWNLOAD_WORKERS
@@ -563,8 +654,10 @@ def update_history(
                 failures[symbol] = str(exc)
                 logger.warning("%s 日线下载失败：%s", symbol, exc, exc_info=True)
             else:
-                database.save_daily(connection, history, stitch_qfq=True)
+                pending_frames.append(history)
                 saved += 1
+                if len(pending_frames) >= config.HISTORY_SAVE_BATCH_SIZE:
+                    flush_frames()
                 if saved % 100 == 0:
                     logger.info("已保存 %s/%s 只股票日线", saved, len(symbols))
             if progress is not None and symbols:
@@ -573,6 +666,7 @@ def update_history(
                     len(symbols),
                     f"已处理 {completed}/{len(symbols)} 只股票（成功 {saved}，失败 {len(failures)}）",
                 )
+    flush_frames()
     result = {
         "date": end.isoformat(),
         "saved": saved,
