@@ -1,4 +1,4 @@
-"""个人使用的实时扫描、关注复盘、数据维护及历史回测页面。"""
+"""个人使用的实时扫描、低位池预览、关注复盘、数据维护及历史回测页面。"""
 
 import json
 import logging
@@ -90,16 +90,17 @@ def _render_kline_chart(
     for window in (20, 60):
         history[f"MA{window}"] = history.close.rolling(window).mean()
     history = history.tail(121 if has_intraday else 120).reset_index(drop=True)
+    dates = pd.to_datetime(history["date"]).dt.strftime("%Y-%m-%d")
     figure = make_subplots(
         rows=2,
         cols=1,
         shared_xaxes=True,
-        row_heights=[0.75, 0.25],
+        row_heights=[0.74, 0.26],
         vertical_spacing=0.04,
     )
     figure.add_trace(
         go.Candlestick(
-            x=history.date,
+            x=dates,
             open=history.open,
             high=history.high,
             low=history.low,
@@ -113,7 +114,7 @@ def _render_kline_chart(
     )
     for window in (20, 60):
         figure.add_trace(
-            go.Scatter(x=history.date, y=history[f"MA{window}"], name=f"MA{window}"),
+            go.Scatter(x=dates, y=history[f"MA{window}"], name=f"MA{window}"),
             row=1,
             col=1,
         )
@@ -150,7 +151,7 @@ def _render_kline_chart(
         bar_colors[-1] = "#f59e0b"
     figure.add_trace(
         go.Bar(
-            x=history.date,
+            x=dates,
             y=history.volume,
             name="成交量（手）",
             marker_color=bar_colors,
@@ -158,10 +159,18 @@ def _render_kline_chart(
         row=2,
         col=1,
     )
+    figure.update_xaxes(type="category", nticks=10)
     figure.update_layout(
-        height=650,
+        height=540,
         xaxis_rangeslider_visible=False,
-        margin={"l": 10, "r": 10, "t": 20, "b": 10},
+        legend={
+            "orientation": "h",
+            "yanchor": "bottom",
+            "y": 1.01,
+            "xanchor": "right",
+            "x": 1,
+        },
+        margin={"l": 10, "r": 10, "t": 30, "b": 10},
     )
     st.plotly_chart(figure, width="stretch")
     if has_intraday:
@@ -187,10 +196,10 @@ def show_detail(connection, row, *, scan_timestamp: str | None = None):
     ):
         column.metric(label, value)
     if pd.notna(row.position_120):
-        st.write(
-            f"位于 120 日价格区间底部 {row.position_120:.1%}；"
-            f"比 120 日高点低 {-row.drawdown_120:.1%}；"
-            f"距 60 日低点上涨 {row.distance_low_60:.1%}；量比 {row.volume_ratio:.2f}。"
+        st.caption(
+            f"位于 120 日价格区间底部 {row.position_120:.1%} · "
+            f"较 120 日高点回撤 {-row.drawdown_120:.1%} · "
+            f"距 60 日低点上涨 {row.distance_low_60:.1%}"
         )
 
     if scan_timestamp:
@@ -206,15 +215,13 @@ def show_detail(connection, row, *, scan_timestamp: str | None = None):
             ]
             if not matched.empty and pd.notna(matched.iloc[0]["note"]):
                 existing_note = str(matched.iloc[0]["note"])
-        note_col, btn_col = st.columns([4, 1])
+        note_col, btn_col = st.columns([4, 1], vertical_alignment="bottom")
         note = note_col.text_input(
             "复盘笔记（选填）",
             value=existing_note,
             placeholder="记录关注理由，例如：低位放量反包、突破MA20...",
             key=f"signal_note_{scan_timestamp}_{row.symbol}",
         )
-        btn_col.write("")
-        btn_col.write("")
         if btn_col.button(
             "加入关注",
             use_container_width=True,
@@ -236,8 +243,13 @@ def show_detail(connection, row, *, scan_timestamp: str | None = None):
 
 
 def dashboard():
-    bar_scan, bar_history = st.columns([1, 3])
-    clicked = bar_scan.button("扫描一次", key="btn_scan_once")
+    bar_scan, bar_history = st.columns([1.2, 2.8], vertical_alignment="bottom")
+    clicked = bar_scan.button(
+        "扫描一次",
+        type="primary",
+        use_container_width=True,
+        key="btn_scan_once",
+    )
     try:
         with database.connect() as connection:
             phase = "手动待命"
@@ -279,15 +291,29 @@ def dashboard():
                     st.success(message)
                 else:
                     st.info(message)
-            timestamps = database.list_scan_timestamps(connection)
+
+            state = database.load_state()
+            latest_ts_raw = state.get("scan", {}).get("timestamp")
+            latest_ts = (
+                pd.Timestamp(latest_ts_raw).to_pydatetime() if latest_ts_raw else None
+            )
+            timestamps = [
+                ts
+                for ts in database.list_scan_timestamps(connection)
+                if latest_ts is None or ts != latest_ts
+            ]
             history_options = [None, *timestamps]
             selected_ts = bar_history.selectbox(
                 "查看扫描批次",
                 history_options,
                 format_func=lambda value: (
-                    "最新扫描"
-                    if value is None
-                    else pd.Timestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+                    f"最新扫描（{pd.Timestamp(latest_ts).strftime('%Y-%m-%d %H:%M:%S')}）"
+                    if value is None and latest_ts is not None
+                    else (
+                        "最新扫描（暂无记录）"
+                        if value is None
+                        else f"历史批次 · {pd.Timestamp(value).strftime('%Y-%m-%d %H:%M:%S')}"
+                    )
                 ),
                 key="scan_history_select",
                 label_visibility="collapsed",
@@ -299,92 +325,112 @@ def dashboard():
                     connection, selected_ts
                 )
                 st.info(
-                    f"正在回看历史扫描批次：{pd.Timestamp(selected_ts).strftime('%Y-%m-%d %H:%M:%S')}（选回“最新扫描”可恢复最新视图）。"
+                    f"正在回看历史扫描批次：{pd.Timestamp(selected_ts).strftime('%Y-%m-%d %H:%M:%S')}（选回顶部“最新扫描”可恢复最新视图）。"
                 )
             st.caption(
                 f"状态：{st.session_state.get('phase', phase)} · "
-                f"当前展示扫描：{metadata.get('timestamp', '尚未扫描')}（上海时间）"
+                f"当前展示批次：{metadata.get('timestamp', '尚未扫描')}（上海时间）"
             )
-            if not database.load_state().get("pool_date"):
-                st.info("还没有低位股票池，可在左侧“数据维护”点击更新并建池。")
-            filters = st.columns(4)
-            ratio = filters[0].number_input(
-                "最低量比",
-                min_value=config.VOLUME_RATIO_MIN,
-                value=config.VOLUME_RATIO_MIN,
-                step=0.1,
-            )
-            amount = filters[1].number_input(
-                "最低成交额（万元）",
-                min_value=config.MIN_AMOUNT / 10000,
-                value=config.MIN_AMOUNT / 10000,
-                step=1000.0,
-            )
-            position = filters[2].number_input(
-                "最大120日价格位置",
-                min_value=0.0,
-                max_value=config.BOTTOM_POSITION_MAX,
-                value=config.BOTTOM_POSITION_MAX,
-                step=0.01,
-            )
-            score = filters[3].number_input(
-                "最低评分", min_value=0.0, max_value=100.0, value=0.0
-            )
+            if not state.get("pool_date"):
+                st.info("还没有低位股票池，可在左侧“数据维护”点击“一键更新并建池”。")
+
+            metrics_slot = st.container()
+            with st.expander("筛选条件（仅影响显示，不改库）", expanded=False):
+                filters = st.columns(4)
+                ratio = filters[0].number_input(
+                    "最低量比",
+                    min_value=config.VOLUME_RATIO_MIN,
+                    value=config.VOLUME_RATIO_MIN,
+                    step=0.1,
+                )
+                amount = filters[1].number_input(
+                    "最低成交额（万元）",
+                    min_value=config.MIN_AMOUNT / 10000,
+                    value=config.MIN_AMOUNT / 10000,
+                    step=1000.0,
+                )
+                position = filters[2].number_input(
+                    "最大120日价格位置",
+                    min_value=0.0,
+                    max_value=config.BOTTOM_POSITION_MAX,
+                    value=config.BOTTOM_POSITION_MAX,
+                    step=0.01,
+                )
+                score = filters[3].number_input(
+                    "最低评分", min_value=0.0, max_value=100.0, value=0.0
+                )
+
             position_ok = rows.position_120.isna() | (rows.position_120 <= position)
             shown = rows.loc[
                 (rows.volume_ratio >= ratio)
                 & (rows.amount >= amount * 10000)
                 & position_ok
                 & (rows.priority_score >= score)
-            ]
-            metrics = st.columns(3)
-            current_pool_date = database.load_state().get("pool_date")
-            if selected_ts is None and current_pool_date:
-                pool_size = len(database.load_pool(connection, current_pool_date))
-                pool_label = f"最新低位股票池（{current_pool_date}）"
-            else:
-                pool_size = metadata.get(
-                    "pool_size", len(database.load_pool(connection))
-                )
-                pool_label = "低位股票池"
-            metrics[0].metric(pool_label, pool_size)
-            metrics[1].metric("扫描候选", metadata.get("candidate_count", 0))
-            metrics[2].metric("显示条件内候选", len(shown))
-            count = st.radio("显示数量", [50, 20], horizontal=True)
-            shown = shown.head(count).reset_index(drop=True)
+            ].reset_index(drop=True)
+
+            with metrics_slot:
+                metrics = st.columns(3)
+                current_pool_date = state.get("pool_date")
+                if selected_ts is None and current_pool_date:
+                    pool_size = len(database.load_pool(connection, current_pool_date))
+                    pool_label = f"最新低位股票池（{current_pool_date}）"
+                else:
+                    pool_size = metadata.get(
+                        "pool_size", len(database.load_pool(connection))
+                    )
+                    pool_label = "低位股票池"
+                metrics[0].metric(pool_label, pool_size)
+                metrics[1].metric("扫描候选", metadata.get("candidate_count", 0))
+                metrics[2].metric("显示条件内候选", len(shown))
+
             if shown.empty:
                 st.info("暂无符合显示条件的候选。")
                 return
+            display = shown.copy()
+            display["amount_yi"] = display["amount"] / 1e8
+            display["position_120_pct"] = display["position_120"] * 100
             columns = [
                 "symbol",
                 "name",
                 "price",
                 "change_pct",
                 "volume_ratio",
-                "amount",
+                "amount_yi",
                 "turnover",
-                "position_120",
+                "position_120_pct",
                 "clv",
                 "priority_score",
             ]
-            labels = [
-                "代码",
-                "名称",
-                "最新价",
-                "涨跌幅(%)",
-                "量比",
-                "成交额(元)",
-                "换手率(%)",
-                "120日价格位置",
-                "CLV",
-                "查看优先级评分",
-            ]
             event = st.dataframe(
-                shown[columns],
+                display[columns],
                 hide_index=True,
                 on_select="rerun",
                 selection_mode="single-row",
-                column_config=dict(zip(columns, labels)),
+                width="stretch",
+                column_config={
+                    "symbol": st.column_config.TextColumn("代码"),
+                    "name": st.column_config.TextColumn("名称"),
+                    "price": st.column_config.NumberColumn("最新价", format="%.2f"),
+                    "change_pct": st.column_config.NumberColumn(
+                        "涨跌幅", format="%.2f%%"
+                    ),
+                    "volume_ratio": st.column_config.NumberColumn(
+                        "量比", format="%.2f"
+                    ),
+                    "amount_yi": st.column_config.NumberColumn(
+                        "成交额(亿)", format="%.2f"
+                    ),
+                    "turnover": st.column_config.NumberColumn(
+                        "换手率", format="%.2f%%"
+                    ),
+                    "position_120_pct": st.column_config.NumberColumn(
+                        "120日位置", format="%.1f%%"
+                    ),
+                    "clv": st.column_config.NumberColumn("CLV", format="%.2f"),
+                    "priority_score": st.column_config.ProgressColumn(
+                        "优先级评分", min_value=0.0, max_value=100.0, format="%.1f"
+                    ),
+                },
                 key=f"results_{metadata.get('timestamp')}",
             )
             if event.selection.rows:
@@ -392,6 +438,7 @@ def dashboard():
                     event.selection.rows[0]
                 ].symbol
             symbols = rows.symbol.tolist()
+            name_map = dict(zip(rows["symbol"], rows["name"]))
             selected = st.session_state.get("detail_symbol")
             options = [None, *symbols]
             symbol = st.selectbox(
@@ -399,7 +446,9 @@ def dashboard():
                 options,
                 index=options.index(selected) if selected in symbols else 0,
                 format_func=lambda value: (
-                    "选择股票或点击上方表格" if value is None else value
+                    "点击上方表格行或下拉选择股票"
+                    if value is None
+                    else f"{value} · {name_map.get(value, '')}"
                 ),
                 key="detail_symbol_select",
             )
@@ -447,9 +496,7 @@ def render_signals_tab():
                     "—" if pd.isna(value) else pd.Timestamp(value).strftime("%Y-%m-%d")
                 )
             )
-            display["return_since"] = display["return_since"].map(
-                lambda value: "—" if pd.isna(value) else f"{value:.2%}"
-            )
+            display["return_since_pct"] = display["return_since"] * 100
             columns = [
                 "timestamp",
                 "symbol",
@@ -458,31 +505,47 @@ def render_signals_tab():
                 "signal_price",
                 "latest_date",
                 "latest_close",
-                "return_since",
+                "return_since_pct",
                 "note",
             ]
-            labels = [
-                "关注时间",
-                "代码",
-                "名称",
-                "当时评分",
-                "关注价",
-                "最新日线",
-                "最新收盘价",
-                "关注以来涨跌幅",
-                "复盘笔记",
-            ]
-            st.dataframe(
+            event = st.dataframe(
                 display[columns],
                 hide_index=True,
-                column_config=dict(zip(columns, labels)),
+                on_select="rerun",
+                selection_mode="single-row",
+                column_config={
+                    "timestamp": st.column_config.TextColumn("关注时间"),
+                    "symbol": st.column_config.TextColumn("代码"),
+                    "name": st.column_config.TextColumn("名称"),
+                    "priority_score": st.column_config.NumberColumn(
+                        "当时评分", format="%.1f"
+                    ),
+                    "signal_price": st.column_config.NumberColumn(
+                        "关注价", format="%.2f"
+                    ),
+                    "latest_date": st.column_config.TextColumn("最新日线"),
+                    "latest_close": st.column_config.NumberColumn(
+                        "最新收盘价", format="%.2f"
+                    ),
+                    "return_since_pct": st.column_config.NumberColumn(
+                        "关注以来涨跌幅", format="%.2f%%"
+                    ),
+                    "note": st.column_config.TextColumn("复盘笔记"),
+                },
                 width="stretch",
+                key="signals_table",
             )
+            if event.selection.rows:
+                st.session_state.manage_signal_idx = event.selection.rows[0]
             st.divider()
             options = list(range(len(signals)))
+            default_idx = st.session_state.get("manage_signal_idx", 0)
+            if default_idx not in options:
+                default_idx = 0
             idx = st.selectbox(
                 "管理关注记录",
                 options,
+                index=default_idx,
                 format_func=lambda i: (
                     f"{pd.Timestamp(signals.iloc[i]['timestamp']).strftime('%Y-%m-%d %H:%M:%S')} · "
                     f"{signals.iloc[i]['symbol']} {signals.iloc[i]['name']}"
@@ -490,14 +553,14 @@ def render_signals_tab():
                 key="manage_signal_select",
             )
             target = signals.iloc[idx]
-            edit_col, save_col, del_col = st.columns([4, 1, 1])
+            edit_col, save_col, del_col = st.columns(
+                [4, 1, 1], vertical_alignment="bottom"
+            )
             new_note = edit_col.text_input(
                 "更新复盘笔记",
                 value="" if pd.isna(target["note"]) else str(target["note"]),
                 key=f"edit_signal_note_{target['timestamp']}_{target['symbol']}",
             )
-            save_col.write("")
-            save_col.write("")
             if save_col.button(
                 "更新笔记",
                 use_container_width=True,
@@ -516,8 +579,6 @@ def render_signals_tab():
                     f"已更新 {target['symbol']} · {target['name']} 的复盘笔记。",
                 )
                 st.rerun()
-            del_col.write("")
-            del_col.write("")
             if del_col.button(
                 "删除记录",
                 use_container_width=True,
@@ -566,7 +627,7 @@ def _load_saved_backtest():
 
 def render_backtest_tab():
     st.caption("基于收盘日线近似统计历史收益分布，不等同于盘中实时成交效果。")
-    controls = st.columns(3)
+    controls = st.columns([1.2, 1.4, 1.4, 1], vertical_alignment="bottom")
     clv_min = controls[0].selectbox(
         "CLV 下限",
         [None, 0.6, 0.8],
@@ -574,7 +635,7 @@ def render_backtest_tab():
         key="bt_clv_min",
     )
     turnover_min = controls[1].number_input(
-        "最低换手率（%，0 表示不限）",
+        "最低换手率（%，0 为不限）",
         min_value=0.0,
         value=0.0,
         step=0.5,
@@ -588,7 +649,12 @@ def render_backtest_tab():
         step=0.05,
         key="bt_position_max",
     )
-    run_clicked = st.button("运行历史回测", key="btn_run_backtest")
+    run_clicked = controls[3].button(
+        "运行回测",
+        type="primary",
+        use_container_width=True,
+        key="btn_run_backtest",
+    )
     if run_clicked:
         try:
             with (
@@ -608,7 +674,7 @@ def render_backtest_tab():
             st.error(f"回测失败：{exc}")
     cached = st.session_state.get("backtest_result") or _load_saved_backtest()
     if cached is None:
-        st.info("暂无回测结果，点击上方“运行历史回测”即可生成。")
+        st.info("暂无回测结果，点击上方“运行回测”即可生成。")
         return
     summary, excursions = cached
     stats = st.columns(4)
@@ -670,10 +736,8 @@ def render_maintenance_sidebar():
     update_info = state.get("update", {})
     current_source = state.get("history_source")
     st.sidebar.caption(
-        f"标的：{total_stocks} 只 · "
-        f"历史源：{current_source or '未初始化'} · "
-        f"最近更新：{update_info.get('date', '尚未更新')} · "
-        f"股票池：{state.get('pool_date', '尚未生成')}"
+        f"标的：{total_stocks} 只 · 历史源：{current_source or '未初始化'}\n\n"
+        f"最近更新：{update_info.get('date', '尚未更新')} · 股票池：{state.get('pool_date', '尚未生成')}"
     )
 
     update_and_pool = st.sidebar.button(
@@ -682,18 +746,9 @@ def render_maintenance_sidebar():
         use_container_width=True,
         key="btn_update_and_pool",
     )
-    col_update, col_pool = st.sidebar.columns(2)
-    update_only = col_update.button(
-        "更新日线",
-        use_container_width=True,
-        key="btn_update_only",
-    )
-    pool_only = col_pool.button(
-        "生成股票池",
-        use_container_width=True,
-        key="btn_build_pool",
-    )
-    with st.sidebar.expander("初始化 / 补齐历史日线（接口配置）", expanded=True):
+    st.sidebar.caption("每日收盘后点击一次即可更新当日日线并刷新低位股票池。")
+
+    with st.sidebar.expander("高级维护与接口配置", expanded=not bool(current_source)):
         source_options = list(data_source.HISTORY_SOURCES)
         default_source = (
             current_source if current_source in source_options else "tencent"
@@ -709,16 +764,26 @@ def render_maintenance_sidebar():
             st.info(
                 f"当前库历史源为 {current_source}，切换为 {selected_source} 将清空旧日线并按新接口全量重拉近 250 日（历史扫描与关注记录保留）。"
             )
-        st.caption(
-            "首次使用、切换接口或漏更超过 1 个交易日时使用；支持断点续传。每日收盘更新与盘中扫描继续使用新浪批量接口。"
-        )
         auto_pool = st.checkbox(
-            "完成后自动生成股票池", value=True, key="chk_init_auto_pool"
+            "补齐后自动生成股票池", value=True, key="chk_init_auto_pool"
         )
         init_clicked = st.button(
             "初始化 / 补齐近 250 日日线",
             use_container_width=True,
             key="btn_init_history",
+        )
+        st.divider()
+        st.caption("分步操作（一般无需单独点击）")
+        col_update, col_pool = st.columns(2)
+        update_only = col_update.button(
+            "仅更新日线",
+            use_container_width=True,
+            key="btn_update_only",
+        )
+        pool_only = col_pool.button(
+            "仅建股票池",
+            use_container_width=True,
+            key="btn_build_pool",
         )
 
     if not (update_and_pool or update_only or pool_only or init_clicked):
@@ -788,7 +853,7 @@ def render_pool_tab():
     state = database.load_state()
     pool_date = state.get("pool_date")
     if not pool_date:
-        st.info("暂无低位股票池，请先在左侧“数据维护”点击初始化/更新并建池。")
+        st.info("暂无低位股票池，请先在左侧“数据维护”点击“一键更新并建池”。")
         return
     try:
         with database.connect() as connection:
@@ -810,64 +875,79 @@ def render_pool_tab():
                     keyword, case=False, na=False
                 ) | filtered["name"].str.contains(keyword, case=False, na=False)
                 filtered = filtered.loc[mask]
-            display = filtered.copy()
+            shown = filtered.head(200).reset_index(drop=True)
+            display = shown.copy()
             for column in ("position_120", "drawdown_120", "distance_low_60"):
-                display[column] = display[column].map(
-                    lambda value: "—" if pd.isna(value) else f"{value:.1%}"
-                )
-            display["bottom_score"] = display["bottom_score"].map(
-                lambda value: "—" if pd.isna(value) else f"{value:.3f}"
-            )
+                display[f"{column}_pct"] = display[column] * 100
             columns = [
                 "symbol",
                 "name",
                 "close",
-                "position_120",
-                "drawdown_120",
-                "distance_low_60",
+                "position_120_pct",
+                "drawdown_120_pct",
+                "distance_low_60_pct",
                 "bottom_score",
             ]
-            labels = [
-                "代码",
-                "名称",
-                "最新收盘价",
-                "120日价格位置",
-                "120日回撤",
-                "距60日低点涨幅",
-                "底部得分",
-            ]
-            st.dataframe(
-                display[columns].head(200),
+            event = st.dataframe(
+                display[columns],
                 hide_index=True,
-                column_config=dict(zip(columns, labels)),
+                on_select="rerun",
+                selection_mode="single-row",
+                column_config={
+                    "symbol": st.column_config.TextColumn("代码"),
+                    "name": st.column_config.TextColumn("名称"),
+                    "close": st.column_config.NumberColumn("最新收盘价", format="%.2f"),
+                    "position_120_pct": st.column_config.NumberColumn(
+                        "120日位置", format="%.1f%%"
+                    ),
+                    "drawdown_120_pct": st.column_config.NumberColumn(
+                        "120日回撤", format="%.1f%%"
+                    ),
+                    "distance_low_60_pct": st.column_config.NumberColumn(
+                        "距60日低点", format="%.1f%%"
+                    ),
+                    "bottom_score": st.column_config.ProgressColumn(
+                        "底部得分", min_value=0.0, max_value=1.0, format="%.2f"
+                    ),
+                },
                 width="stretch",
+                key=f"pool_table_{pool_date}_{keyword}",
             )
             if len(filtered) > 200:
                 st.caption(
                     f"当前匹配 {len(filtered)} 只，表格仅展示前 200 只；可通过上方搜索框精准定位。"
                 )
-            symbols = filtered["symbol"].tolist()
-            if not symbols:
+            if shown.empty:
                 st.info("未匹配到符合搜索条件的股票。")
                 return
-            name_map = dict(zip(filtered["symbol"], filtered["name"]))
+            if event.selection.rows:
+                st.session_state.pool_detail_symbol = shown.iloc[
+                    event.selection.rows[0]
+                ].symbol
+            symbols = shown["symbol"].tolist()
+            name_map = dict(zip(shown["symbol"], shown["name"]))
+            selected_default = st.session_state.get("pool_detail_symbol")
+            options = [None, *symbols]
             selected = st.selectbox(
                 "查看池内个股 K 线",
-                [None, *symbols[:200]],
+                options,
+                index=options.index(selected_default)
+                if selected_default in symbols
+                else 0,
                 format_func=lambda value: (
-                    "选择股票查看 120 日前复权 K 线"
+                    "点击上方表格行或下拉选择股票"
                     if value is None
                     else f"{value} · {name_map.get(value, '')}"
                 ),
                 key="pool_detail_symbol_select",
             )
             if selected is not None:
-                row = filtered.loc[filtered["symbol"] == selected].iloc[0]
+                row = shown.loc[shown["symbol"] == selected].iloc[0]
                 st.subheader(f"{row.symbol} · {row['name']}")
-                st.write(
-                    f"收盘价 {row.close:.2f}；120 日位置 {row.position_120:.1%}；"
-                    f"120 日回撤 {row.drawdown_120:.1%}；距 60 日低点 +{row.distance_low_60:.1%}；"
-                    f"底部得分 {row.bottom_score:.3f}。"
+                st.caption(
+                    f"收盘价 {row.close:.2f} · 120日位置 {row.position_120:.1%} · "
+                    f"120日回撤 {row.drawdown_120:.1%} · 距60日低点 +{row.distance_low_60:.1%} · "
+                    f"底部得分 {row.bottom_score:.3f}"
                 )
                 _render_kline_chart(connection, selected)
     except Exception as exc:
